@@ -1,5 +1,8 @@
 # Stage 0.2.1 Report: Strict JSON Contract Fix
 
+> Historical record of the 0.2.1 release. Size and memory bounds were added
+> in 0.2.2. See [STAGE_0_2_2_REPORT.md](STAGE_0_2_2_REPORT.md).
+
 Version 0.2.1. Starting point: `XX-AGI-Stage-0.2-Remediation.zip` (SHA-256
 `3e5dde4b2393373b0728f9d6b2fc94795684fed2fe4ca07cdc4e5e2be6b2f5f6`, verified),
 identical to commit `78f50e7`.

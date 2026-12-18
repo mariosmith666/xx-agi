@@ -4,7 +4,7 @@ from __future__ import annotations
 import io
 from typing import Dict, List
 
-from .. import fs
+from .. import fs, strictjson
 from ..agent import Agent, AgentError, Context, Result, register
 from ..options import ChoiceOption, IntOption
 from ..sanitize import safe_text
@@ -12,6 +12,16 @@ from ..sanitize import safe_text
 MAX_TERMS = 32
 MAX_LINE_CHARS = 300
 LIMIT_MAX = 10_000
+HIT_OVERHEAD_BYTES = 48  # JSON keys, quotes and line number of one hit
+
+
+def data_budget() -> int:
+    """Bytes of hit data (path + text) collected before stopping.
+
+    Three quarters of the strict JSON limit, so `Result.data` always passes
+    validation, even with very long paths or 4-byte characters.
+    """
+    return strictjson.MAX_JSON_BYTES * 3 // 4
 
 
 @register
@@ -40,6 +50,8 @@ class Researcher(Agent):
         report = fs.ScanReport()
         hits: List[Dict] = []
         truncated = False
+        size_capped = False
+        budget, used = data_budget(), 0
         for rel, path in fs.iter_files(root, report, policy):
             try:
                 text = fs.read_text(path, root_real=root)
@@ -56,11 +68,17 @@ class Researcher(Agent):
             report.files_scanned += 1
             for lineno, line in enumerate(io.StringIO(text, newline=None), 1):
                 if all(t in line.casefold() for t in terms):
-                    hits.append({
+                    hit = {
                         "path": safe_text(rel, allow_tab=False),
                         "line": lineno,
                         "text": safe_text(line.rstrip("\n")[:MAX_LINE_CHARS]),
-                    })
+                    }
+                    used += (len(hit["path"].encode("utf-8")) + len(hit["text"].encode("utf-8"))
+                             + HIT_OVERHEAD_BYTES)
+                    if used > budget:
+                        truncated = size_capped = True
+                        break
+                    hits.append(hit)
                     if len(hits) >= limit:
                         truncated = True
                         break
@@ -68,6 +86,9 @@ class Researcher(Agent):
                 break
 
         warnings = []
+        if size_capped:
+            warnings.append(f"stopped after {len(hits)} hit(s): result data reached the "
+                            f"{budget}-byte size budget")
         if report.errors_total:
             warnings.append(f"{report.errors_total} path(s) could not be read "
                             f"(permission denied, vanished, or symlink race); see data.errors")
@@ -84,6 +105,7 @@ class Researcher(Agent):
                 "hits": hits,
                 "files_scanned": report.files_scanned,
                 "truncated": truncated,
+                "size_capped": size_capped,
                 "limit": limit,
                 "skipped": dict(sorted(report.skipped.items())),
                 "errors": report.errors,

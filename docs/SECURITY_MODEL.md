@@ -1,4 +1,4 @@
-# XX-AGI Security Model (Stage 0.2.1)
+# XX-AGI Security Model (Stage 0.2.2)
 
 This document states what XX-AGI does and does not protect against. It
 is not a claim that the project is secure against malicious code. It is
@@ -143,5 +143,69 @@ with `describe_exception()`, which tolerates a failing `__str__`.
 | Analyst `top` | 0–1,000 (default 10) | option |
 | Analyst numbers analyzed | 1,000,000 | `analyst.MAX_NUMBERS` |
 
+| Strict JSON size: any string or key, each validated value, and each JSON document | 16,777,216 bytes (16 MiB), UTF-8 | `strictjson.MAX_JSON_BYTES` |
+| Strict JSON values per validated value | 1,000,000 | `strictjson.MAX_NODES` |
+| Strict JSON nesting depth | 64 | `strictjson.MAX_DEPTH` |
+| Strict JSON integer size | 4,096 bits | `strictjson.MAX_INT_BITS` |
+| Researcher hit data per run | 12,582,912 bytes (¾ of the JSON limit) | `researcher.data_budget()` |
+| Agent exception text in error output | 2,000 characters | `strictjson.MAX_MESSAGE_CHARS` |
+
 Not limited: total number of files or total time of a Researcher scan
 across a very large tree. Use a narrow `--root`.
+
+### Strict JSON size limit (since 0.2.2)
+
+**Why 16 MiB.** Input is capped at 10 MB. The largest ASCII result a
+built-in agent produces at maximum settings (Researcher, 10,000 hits of
+300-character lines) serializes to about 7 MB with `--json`, so 16 MiB fits
+it with room to spare. It also keeps the memory a single JSON document can
+take bounded and small. It's a module constant, not a user setting, which
+avoids a new configuration path.
+
+**How it's enforced.**
+
+1. While validating (`strictjson.check`), each string and dict key is
+   measured in UTF-8 bytes. A string with more characters than the limit is
+   rejected without being encoded or copied. The compact serialized size of
+   the whole value, counting every string, key, number and separator at
+   every level, is a lower bound on the output size. It stops at the limit.
+2. The walk keeps one iterator per open container (≤ 64), never a list of a
+   container's children. It counts each value as it reaches it, so the node,
+   depth and size limits apply before any large temporary structure exists.
+   Measured with `tracemalloc` on the same machine: validating a
+   2,000,000-element list allocated about 278 MB before rejecting it in
+   0.2.1; in 0.2.2 the peak is under 1 MB.
+3. While serializing (`strictjson.dumps`), the output is produced in chunks
+   and counted. Output is ASCII, so characters equal bytes. It stops as soon
+   as the total would pass the limit. Nothing is returned or written unless
+   the whole document fits. Options that could convert values or relax the
+   checks (`default`, `cls`, `allow_nan`, `ensure_ascii`, `check_circular`)
+   are refused.
+
+**Errors.** Oversized agent data → `agent_contract` (exit 3). Oversized
+`--json` document → `serialization` (exit 3), and stdout holds only the
+error document. Exit codes are unchanged.
+
+**Known consequences and limitations.**
+
+- JSON output is ASCII-escaped, so each non-ASCII character takes 6 bytes
+  (12 for characters outside the Basic Multilingual Plane), and each
+  control character 2 to 6. A result well under 16 MiB of text can
+  therefore be refused in `--json` mode. Measured: Researcher with
+  `-o limit=10000` over 300-character lines takes about 7 MB for ASCII text
+  (accepted) but more than 16 MiB for accented or CJK text (refused). The
+  same searches succeed in text mode.
+- `Result.data` and `Result.warnings` are each validated against the full
+  limit. The combined document is enforced at output time.
+- Peak memory while serializing is about the limit (the collected output)
+  plus the escaped form of the largest single string (up to 6 times its
+  UTF-8 size), plus a copy when the chunks are joined.
+- `Result.output` (text) is still limited by characters (10,000,000), not
+  bytes, so text-mode output isn't bounded by the JSON limit.
+- **This is resource protection, not isolation.** A trusted plugin runs
+  in-process with full user permissions. It can allocate any amount of
+  memory, or change its data from another thread after validation, before
+  the CLI ever sees it. The validator detects a container changing size
+  during the walk, and `dumps` re-validates and catches type errors raised
+  during serialization, but neither is a guarantee against deliberate
+  concurrent mutation by trusted code.

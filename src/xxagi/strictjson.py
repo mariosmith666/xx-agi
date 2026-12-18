@@ -1,4 +1,4 @@
-"""Strict JSON validation and serialization.
+"""Strict, resource-bounded JSON validation and serialization.
 
 `check(value)` accepts only values that serialize to standard JSON (RFC 8259)
 with no conversion of any kind:
@@ -12,19 +12,38 @@ with no conversion of any kind:
 * ints must fit `MAX_INT_BITS`, so Python's int-to-str digit limit is never hit.
 * strings must be valid Unicode (no lone surrogates).
 * nesting depth <= MAX_DEPTH, total values <= MAX_NODES, no reference cycles.
+  Shared (non-cyclic) references are allowed and are counted once per
+  occurrence, exactly as they would be serialized.
 
-The walk is iterative and never calls methods on the values it checks, so it
-can't raise anything except StrictJSONError.
+Size limit (Stage 0.2.2): one budget, `MAX_JSON_BYTES` UTF-8 bytes, enforced
+at three points:
+
+1. any single string or dict key: its UTF-8 length must be <= the limit;
+2. the whole value: its *compact* serialized size (UTF-8, no indentation,
+   no escaping; a lower bound on the real output) must be <= the limit;
+   strings and keys are counted in aggregate across all nesting levels;
+3. `dumps()`: the actual serialized document, counted while it's produced,
+   must be <= the limit, otherwise nothing is returned.
+
+The walk is iterative. It visits one value at a time from a stack of
+iterators, so it never builds a list of a container's children, and it
+stops as soon as a limit is crossed. It never calls methods on the values it
+checks, and it can't raise anything except StrictJSONError.
 """
 from __future__ import annotations
 
 import json
 import math
-from typing import Any, List, Tuple
+from typing import Any, List, Optional
 
 MAX_DEPTH = 64
 MAX_NODES = 1_000_000
 MAX_INT_BITS = 4096  # ~1233 decimal digits; Python's str-conversion limit is 4300
+MAX_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB; see docs/SECURITY_MODEL.md §5
+
+MAX_MESSAGE_CHARS = 2000  # cap on agent-supplied exception text in error output
+_LOG10_2 = math.log10(2)
+_REFUSED_KWARGS = ("default", "cls", "allow_nan", "ensure_ascii", "check_circular")
 
 
 class StrictJSONError(ValueError):
@@ -63,10 +82,19 @@ def describe_exception(exc: BaseException) -> str:
             raise TypeError
     except Exception:
         message = "<exception message unavailable: __str__ failed>"
-    return f"{type_name(exc)}: {message}" if message else type_name(exc)
+    return f"{type_name(exc)}: {clip(message)}" if message else type_name(exc)
+
+
+def clip(text: str, limit: int = MAX_MESSAGE_CHARS) -> str:
+    """Bound a message's length so error output can never be oversized."""
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}... [truncated, {len(text)} characters total]"
 
 
 def has_lone_surrogate(s: str) -> bool:
+    if s.isascii():
+        return False
     try:
         s.encode("utf-8")
     except UnicodeEncodeError:
@@ -74,54 +102,160 @@ def has_lone_surrogate(s: str) -> bool:
     return False
 
 
-def check(value: Any, root: str = "$") -> None:
-    """Raise StrictJSONError if `value` is not strict JSON."""
+def utf8_len(s: str, limit: int) -> int:
+    """UTF-8 byte length of exact str `s`; -1 if it has a lone surrogate.
+
+    Returns `limit + 1` without encoding when `s` has more characters than
+    `limit` (a char is at least one byte), so an oversized string is never
+    copied.
+    """
+    if len(s) > limit:
+        return limit + 1
+    if s.isascii():
+        return len(s)
+    try:
+        return len(s.encode("utf-8"))
+    except UnicodeEncodeError:
+        return -1
+
+
+def _int_digits_lower_bound(v: int) -> int:
+    bits = v.bit_length()
+    digits = int((bits - 1) * _LOG10_2) + 1 if bits else 1
+    return digits + (1 if v < 0 else 0)
+
+
+def check(value: Any, root: str = "$", max_bytes: Optional[int] = None) -> int:
+    """Raise StrictJSONError if `value` is not strict JSON within the limits.
+
+    Returns the compact serialized size in UTF-8 bytes (a lower bound on the
+    size of any serialization of `value`).
+    """
+    limit = MAX_JSON_BYTES if max_bytes is None else max_bytes
+    max_nodes, max_depth, max_bits = MAX_NODES, MAX_DEPTH, MAX_INT_BITS
+    # One frame per open container: [iterator, is_dict, key/index of the
+    # child being visited (None before the first child or while a key is
+    # being checked), id(container), number of children seen].
+    frames: List[list] = []
+    open_ids = set()  # ids of containers on the current path (cycle check)
     nodes = 0
-    # stack entries: (value, path, depth, ancestors-ids)
-    stack: List[Tuple[Any, str, int, frozenset]] = [(value, root, 0, frozenset())]
-    while stack:
-        v, path, depth, ancestors = stack.pop()
-        nodes += 1
-        if nodes > MAX_NODES:
-            raise StrictJSONError(root, f"more than {MAX_NODES} values")
-        t = type(v)
-        if t is str:
-            if has_lone_surrogate(v):
-                raise StrictJSONError(path, "string is not valid Unicode (lone surrogate)")
-        elif t is float:
-            if not math.isfinite(v):
-                raise StrictJSONError(path, f"non-finite float {v!r} is not valid JSON")
-        elif t is int:
-            if v.bit_length() > MAX_INT_BITS:
-                raise StrictJSONError(path, f"integer larger than {MAX_INT_BITS} bits")
-        elif t is bool or t is type(None):
-            pass
-        elif t is dict or t is list or t is tuple:
-            if id(v) in ancestors:
-                raise StrictJSONError(path, "circular reference")
-            if depth >= MAX_DEPTH:
-                raise StrictJSONError(path, f"nesting deeper than {MAX_DEPTH} levels")
-            inner = ancestors | {id(v)}
-            if t is dict:
-                children = []
-                for k, child in v.items():
-                    if type(k) is not str:
-                        raise StrictJSONError(
-                            path, f"dict key of type {type_name(k)} (JSON keys must be str)")
-                    if has_lone_surrogate(k):
-                        raise StrictJSONError(path, "dict key is not valid Unicode (lone surrogate)")
-                    children.append((child, f"{path}[{_key_repr(k)}]", depth + 1, inner))
+    size = 0
+
+    def where() -> str:
+        parts = [root]
+        for _, is_dict, key, _, _ in frames:
+            if key is not None:
+                parts.append(f"[{_key_repr(key)}]" if is_dict else f"[{key}]")
+        return "".join(parts)
+
+    v = value
+    try:
+        while True:
+            # ---- visit v ----
+            nodes += 1
+            if nodes > max_nodes:
+                raise StrictJSONError(root, f"more than {max_nodes} values")
+            t = type(v)
+            if t is str:
+                n = utf8_len(v, limit)
+                if n < 0:
+                    raise StrictJSONError(where(), "string is not valid Unicode (lone surrogate)")
+                if n > limit:
+                    raise StrictJSONError(where(), f"string exceeds the {limit}-byte UTF-8 limit")
+                size += n + 2
+            elif t is float:
+                if not math.isfinite(v):
+                    raise StrictJSONError(where(), f"non-finite float {v!r} is not valid JSON")
+                size += len(float.__repr__(v))
+            elif t is int:
+                if v.bit_length() > max_bits:
+                    raise StrictJSONError(where(), f"integer larger than {max_bits} bits")
+                size += _int_digits_lower_bound(v)
+            elif t is bool:
+                size += 4 if v else 5
+            elif t is type(None):
+                size += 4
+            elif t is dict or t is list or t is tuple:
+                if id(v) in open_ids:
+                    raise StrictJSONError(where(), "circular reference")
+                if len(frames) >= max_depth:
+                    raise StrictJSONError(where(), f"nesting deeper than {max_depth} levels")
+                open_ids.add(id(v))
+                frames.append([iter(v.items()) if t is dict else iter(v), t is dict, None, id(v), 0])
+                size += 2
             else:
-                children = [(child, f"{path}[{i}]", depth + 1, inner) for i, child in enumerate(v)]
-            stack.extend(reversed(children))
-        else:
-            raise StrictJSONError(path, f"unsupported type {type_name(v)}")
+                raise StrictJSONError(where(), f"unsupported type {type_name(v)}")
+            if size > limit:
+                raise StrictJSONError(root, f"JSON size exceeds the {limit}-byte limit "
+                                            f"(reached at {where()})")
+
+            # ---- advance to the next value ----
+            while frames:
+                frame = frames[-1]
+                try:
+                    item = next(frame[0])
+                except StopIteration:
+                    frames.pop()
+                    open_ids.discard(frame[3])
+                    continue
+                if frame[4]:
+                    size += 1  # separator
+                frame[4] += 1
+                if frame[1]:
+                    key, v = item
+                    frame[2] = None  # errors about the key point at the container
+                    if type(key) is not str:
+                        raise StrictJSONError(
+                            where(), f"dict key of type {type_name(key)} (JSON keys must be str)")
+                    n = utf8_len(key, limit)
+                    if n < 0:
+                        raise StrictJSONError(where(), "dict key is not valid Unicode (lone surrogate)")
+                    if n > limit:
+                        raise StrictJSONError(where(), f"dict key exceeds the {limit}-byte UTF-8 limit")
+                    frame[2] = key
+                    size += n + 3  # quotes and colon
+                else:
+                    frame[2] = frame[4] - 1
+                    v = item
+                break
+            else:
+                return size
+    except RuntimeError as exc:  # e.g. "dictionary changed size during iteration"
+        raise StrictJSONError(where(), f"container changed during validation ({exc})") from None
 
 
-def dumps(value: Any, **kw: Any) -> str:
-    """Strictly validate, then serialize. No `default=`/`cls=` hook, no NaN."""
-    for hook in ("default", "cls", "allow_nan"):
-        if hook in kw:
-            raise TypeError(f"strictjson.dumps does not accept {hook}=")
-    check(value)
-    return json.dumps(value, allow_nan=False, **kw)
+class _StrictEncoder(json.JSONEncoder):
+    def default(self, o: Any) -> Any:
+        # Reached only if a value changed after check(). Never converts.
+        raise StrictJSONError("$", f"unsupported type {type_name(o)}")
+
+
+def dumps(value: Any, *, max_bytes: Optional[int] = None, **kw: Any) -> str:
+    """Strictly validate, then serialize within the byte limit.
+
+    The output is ASCII (`ensure_ascii=True`), so its length in characters is
+    its size in UTF-8 bytes. It's produced incrementally and abandoned as
+    soon as it would exceed the limit, so the buffered output never exceeds
+    the limit by more than one chunk, and a partial document is never
+    returned. Accepts `indent`, `separators` and `sort_keys`. Refuses every
+    option that could convert values or relax the checks.
+    """
+    for name in _REFUSED_KWARGS:
+        if name in kw:
+            raise TypeError(f"strictjson.dumps does not accept {name}=")
+    limit = MAX_JSON_BYTES if max_bytes is None else max_bytes
+    check(value, max_bytes=limit)
+    encoder = _StrictEncoder(allow_nan=False, ensure_ascii=True, **kw)
+    chunks: List[str] = []
+    total = 0
+    try:
+        for chunk in encoder.iterencode(value):
+            total += len(chunk)
+            if total > limit:
+                raise StrictJSONError("$", f"serialized JSON exceeds the {limit}-byte limit")
+            chunks.append(chunk)
+    except StrictJSONError:
+        raise
+    except Exception as exc:  # value mutated after check(): never let it escape raw
+        raise StrictJSONError("$", f"serialization failed: {describe_exception(exc)}") from None
+    return "".join(chunks)

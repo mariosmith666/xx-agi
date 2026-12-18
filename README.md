@@ -1,11 +1,12 @@
 # xx-agi
 Specialized multi-agent architecture and implementation for advanced AI systems (XX-AGI). Includes Operator CLI, Researcher, Analyst, and related components.
 
-**Status: Stage 0.2.1 (hardening release). Experimental, not production-ready, not sandboxed.**
+**Status: Stage 0.2.2 (hardening release). Experimental, not production-ready, not sandboxed.**
 Read [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) before enabling any plugin.
 
 | Document | Contents |
 |---|---|
+| [docs/STAGE_0_2_2_REPORT.md](docs/STAGE_0_2_2_REPORT.md) | Stage 0.2.2: strict JSON resource bounds (16 MiB limit) |
 | [docs/STAGE_0_2_1_REPORT.md](docs/STAGE_0_2_1_REPORT.md) | Stage 0.2.1: strict JSON contract fix |
 | [docs/STAGE_0_2_REPORT.md](docs/STAGE_0_2_REPORT.md) | Stage 0.2: audit findings, fixes, behavior changes, unresolved issues, next milestone |
 | [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) | Permissions, plugin trust policy, filesystem rules, resource limits |
@@ -55,6 +56,19 @@ key is rejected with exit code `2`.
 | researcher | `symlinks` | `skip` or `inside` | `skip` | `inside` follows links whose target is inside `--root` |
 | analyst | `top` | integer 0–1000 | 10 | `0` turns off the top-terms list |
 
+### Size limit for structured data and JSON output
+
+`Result.data`, `Result.warnings` and every `--json` document are limited to
+**16 MiB (16,777,216 bytes)**. Every string, dict key and whole value is
+measured in UTF-8 bytes, and the final document is measured as it's written.
+Oversized agent data is a contract failure (exit 3). An oversized `--json`
+document is refused with a `serialization` error (exit 3), and nothing but
+that error document is written. Text mode doesn't produce a JSON document,
+so it's unaffected. Non-ASCII text can hit the limit sooner: JSON output is
+ASCII, so `é` takes 6 bytes. For example, `--json` with `-o limit=10000`
+over lines of CJK text is refused, but the same search in text mode works.
+Details: [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) §5.
+
 Integers must be plain decimal (`5`, `+5`, `05`). `1.5`, `1e3`, `0x10`, values
 with spaces, and non-ASCII digits are rejected.
 
@@ -99,7 +113,7 @@ and `None`. Anything else is rejected as a contract failure, never converted. Se
 ## Tests
 
 ```bash
-python -m unittest discover -s tests          # 179 tests
+python -m unittest discover -s tests          # 221 tests
 scripts/release_check.sh python3.9 python3.13 # compile, 3 consecutive runs, CLI smoke tests
 ```
 

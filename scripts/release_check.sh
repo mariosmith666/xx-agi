@@ -26,6 +26,11 @@ class BadJson(Agent):
 PY
 printf 'Metadata-Version: 2.1\nName: badjson\nVersion: 0.1\n' > "$work/site/badjson-0.1.dist-info/METADATA"
 printf '[xxagi.agents]\nbadjson = badjson_plugin:BadJson\n' > "$work/site/badjson-0.1.dist-info/entry_points.txt"
+# Researcher output over the 16 MiB JSON limit (CJK, 10,000 hits; files under the 2 MB cap).
+mkdir -p "$work/cjk"
+python3 -c 'import sys
+for i in range(10):
+    open(f"{sys.argv[1]}/f{i}.txt", "w", encoding="utf-8").write(("token " + "\u6771" * 294 + "\n") * 1000)' "$work/cjk"
 
 for py in "$@"; do
   echo "=== $("$py" -c 'import platform; print(platform.python_implementation(), platform.python_version())') ($py)"
@@ -36,9 +41,11 @@ for py in "$@"; do
     echo "run $run: $(echo "$out" | grep -E '^Ran ') -> $(echo "$out" | tail -1) (exit $rc)"
     [ $rc -eq 0 ] || { status=1; echo "$out" | tail -30; }
   done
-  out=$("$py" -m unittest discover -s tests -p test_strict_json.py 2>&1); rc=$?
-  echo "strict JSON regression module: $(echo "$out" | grep -E '^Ran ') -> $(echo "$out" | tail -1) (exit $rc)"
-  [ $rc -eq 0 ] || status=1
+  for mod in test_strict_json test_strict_json_limits; do
+    out=$("$py" -m unittest discover -s tests -p "$mod.py" 2>&1); rc=$?
+    echo "$mod module: $(echo "$out" | grep -E '^Ran ') -> $(echo "$out" | tail -1) (exit $rc)"
+    [ $rc -eq 0 ] || status=1
+  done
   smoke() {  # expected-exit description command...
     local want=$1 desc=$2; shift 2
     "$@" >"$work/out" 2>"$work/err"; local got=$?
@@ -65,6 +72,13 @@ for py in "$@"; do
   else echo "smoke ok:   no traceback"; fi
   "$py" -c 'import json,sys; e=json.load(open(sys.argv[1]))["error"]; assert e["type"]=="agent_contract" and "unsupported type BadStr" in e["message"], e' "$work/out" \
     && echo "smoke ok:   error classified agent_contract" || { echo "smoke FAIL: classification"; status=1; }
+  smoke 3 "oversized --json refused" "$py" -m xxagi run researcher token --root "$work/cjk" -o limit=10000 --json
+  json_ok && echo "smoke ok:   size-refusal JSON valid" || { echo "smoke FAIL: size-refusal JSON"; status=1; }
+  "$py" -c 'import json,sys; d=open(sys.argv[1]).read(); e=json.loads(d)["error"]; assert e["type"]=="serialization" and "16777216-byte limit" in e["message"] and len(d) < 2000, e' "$work/out" \
+    && echo "smoke ok:   size refusal classified, no partial output" || { echo "smoke FAIL: size refusal"; status=1; }
+  if grep -q Traceback "$work/err"; then echo "smoke FAIL: traceback on stderr"; status=1
+  else echo "smoke ok:   no traceback (size refusal)"; fi
+  smoke 0 "same search in text mode" "$py" -m xxagi run researcher token --root "$work/cjk" -o limit=10000
 done
 echo "=== overall: $([ $status -eq 0 ] && echo PASS || echo FAIL)"
 exit $status

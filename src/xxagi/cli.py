@@ -148,14 +148,17 @@ def _run_pipeline(args: argparse.Namespace, reg: Registry, ctx: Context) -> None
 
 
 def _error_json(ctx: Optional[Context], kind: str, message: str, agent: Optional[str] = None) -> None:
-    error = {"type": kind, "agent": agent, "message": message}
+    # Messages are already clipped at their source; this is only a safety net.
+    error = {"type": kind, "agent": agent,
+             "message": strictjson.clip(message, 4 * strictjson.MAX_MESSAGE_CHARS)}
     steps = [_step_json(n, r) for n, r in ctx.history] if ctx else []
     try:
         text = strictjson.dumps({"ok": False, "error": error, "steps": steps}, indent=2)
-    except strictjson.StrictJSONError:
-        # A completed step's data was mutated after validation; report without it.
+    except strictjson.StrictJSONError as exc:
+        # Completed steps are too large for the JSON limit, or were mutated
+        # after validation. Report the error without them.
         text = strictjson.dumps({"ok": False, "error": error, "steps": [],
-                                 "steps_omitted": "not strict JSON"}, indent=2)
+                                 "steps_omitted": strictjson.clip(exc.reason)}, indent=2)
     sys.stdout.write(text + "\n")
 
 
@@ -205,7 +208,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except strictjson.StrictJSONError as exc:
         # Data that passed validation became invalid before output (e.g. an
         # agent kept and mutated a reference). Nothing was written to stdout.
-        msg = safe_text(f"output is not strict JSON: {exc}")
+        hint = "; reduce the output (e.g. a lower -o limit) or use text mode" \
+            if "limit" in exc.reason and "byte" in exc.reason else ""
+        msg = safe_text(strictjson.clip(f"JSON output rejected: {exc}{hint}"))
         if as_json:
             sys.stdout.write(strictjson.dumps(
                 {"ok": False, "error": {"type": "serialization", "agent": None, "message": msg},

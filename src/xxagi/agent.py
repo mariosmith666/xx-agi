@@ -133,7 +133,11 @@ def validate_result(agent: str, result: Any) -> Result:
         raise bad(f"Result.ok is {type_name(ok)}, expected bool")
     if type(data) is not dict:
         raise bad(f"Result.data is {type_name(data)}, expected dict")
-    if type(warnings) is not list or not all(type(w) is str for w in warnings):
+    if type(warnings) is not list:
+        raise bad("Result.warnings must be a list of str")
+    if len(warnings) > strictjson.MAX_NODES:  # O(1): bound the loop below
+        raise bad(f"Result.warnings has more than {strictjson.MAX_NODES} entries")
+    if not all(type(w) is str for w in warnings):
         raise bad("Result.warnings must be a list of str")
     try:
         strictjson.check(warnings, root="Result.warnings")

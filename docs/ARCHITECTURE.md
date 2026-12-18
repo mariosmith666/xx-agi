@@ -1,4 +1,4 @@
-# XX-AGI Architecture (Stage 0.2.1)
+# XX-AGI Architecture (Stage 0.2.2)
 
 ## Layout
 
@@ -12,12 +12,12 @@ src/xxagi/
   registry.py        built-ins + trusted plugins; entry-point compatibility (3.9–3.13)
   fs.py              bounded, symlink-aware discovery and safe file reads
   sanitize.py        escaping of untrusted text before printing
-  strictjson.py      strict JSON validation and serialization (no default= hook)
+  strictjson.py      strict, size-bounded JSON validation and serialization (no default= hook)
   agents/
     __init__.py      BUILTIN_AGENTS
     researcher.py    keyword search over files under --root
     analyst.py       text and number statistics
-tests/               179 unittest tests (standard library only)
+tests/               221 unittest tests (standard library only)
 scripts/release_check.sh
 ```
 
@@ -83,6 +83,21 @@ checked values, so agent code can't run, or crash the CLI, during validation
 or serialization. A violation is an `agent_contract` failure naming the exact
 location, e.g. `Result.data['a'][0]['b']: unsupported type set`.
 
+**Size bound** (since 0.2.2): each of `data` and `warnings` must fit in
+`strictjson.MAX_JSON_BYTES` (16 MiB), measured as compact UTF-8 JSON. Every
+string and key is counted, at every nesting level, and shared references
+count once per occurrence. The validator walks one value at a time from a
+stack of iterators, so it uses memory proportional to nesting depth (≤ 64),
+not to container size. It stops at the first limit crossed. Error
+messages:
+
+| Cause | Message (after `not strict JSON: `) |
+|---|---|
+| One string too large | `<path>: string exceeds the 16777216-byte UTF-8 limit` |
+| One dict key too large | `<container path>: dict key exceeds the 16777216-byte UTF-8 limit` |
+| Whole value too large | `Result.data: JSON size exceeds the 16777216-byte limit (reached at <path>)` |
+| Too many values | `Result.data: more than 1000000 values` |
+
 Errors: raise `AgentError` (or `ConfigError`) for bad input (exit 2). Any
 other exception is reported as an agent failure (exit 3). `--debug` prints
 the traceback.
@@ -98,10 +113,14 @@ declares is rejected.
 
 | Agent | Input | Options | `data` keys |
 |---|---|---|---|
-| `researcher` | search terms, all required, case-insensitive (casefold) | `limit` int 1..10000 (50); `symlinks` `skip`\|`inside` (`skip`) | `hits[{path,line,text}]`, `files_scanned`, `truncated`, `limit`, `skipped{reason:n}`, `errors[{path,error}]`, `errors_total` |
+| `researcher` | search terms, all required, case-insensitive (casefold) | `limit` int 1..10000 (50); `symlinks` `skip`\|`inside` (`skip`) | `hits[{path,line,text}]`, `files_scanned`, `truncated`, `size_capped`, `limit`, `skipped{reason:n}`, `errors[{path,error}]`, `errors_total` |
 | `analyst` | any text | `top` int 0..1000 (10); 0 disables the term list | `lines`, `words`, `unique_terms`, `top_terms[[term,n]]`, `numbers{count,min,max,mean,median,stdev}`, plus `non_finite_skipped` and `numbers_truncated` when relevant |
 
-`truncated` is `true` when the `limit` was reached. More matches *may* exist.
+`truncated` is `true` when the `limit` was reached, or when the Researcher
+stopped at its data budget. More matches *may* exist. `size_capped` (since
+0.2.2) is `true` only in the second case: hit data (paths and text) reached
+¾ of the JSON limit (12 MiB), so `Result.data` always passes validation.
+A warning is printed when that happens.
 
 Analyst `numbers` are ASCII decimal literals (`-?[0-9]+(\.[0-9]+)?`) that
 aren't part of a word or dotted version. A statistic that overflows the
@@ -122,6 +141,14 @@ float range is `null`, with a warning.
   is written. If an agent mutates already-validated data so that it's no
   longer strict JSON, the result is a `serialization` error (exit 3) and
   stdout holds only that error document.
+- The whole document is limited to 16 MiB (0.2.2). It's checked first by
+  compact size, then while serializing, where output stops as soon as it
+  would pass the limit. Too large → `serialization` error (exit 3) with the
+  message `JSON output rejected: $: … exceeds the 16777216-byte limit; reduce
+  the output (e.g. a lower -o limit) or use text mode`.
+- If the completed steps themselves are too large to include in an error
+  document, `steps` is `[]` and `steps_omitted` gives the reason.
+- Agent-supplied exception text is clipped to 2,000 characters.
 
 Exit codes: `0` ok, `1` no result or empty intermediate output, `2` usage or
 configuration error, `3` agent failure or OS error, `130` interrupted,
