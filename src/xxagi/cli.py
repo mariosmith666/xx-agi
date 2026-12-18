@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import traceback
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
+from . import strictjson
 from .agent import AgentError, AgentFailure, ConfigError, Context, Result, validate_result
 from .options import parse_pairs, resolve
 from .registry import TRUST_ENV, Registry, load_registry
 from .sanitize import safe_text
+from .strictjson import describe_exception, type_name
 
 EXIT_OK, EXIT_NO_RESULT, EXIT_USAGE, EXIT_ERROR = 0, 1, 2, 3
 EXIT_BROKEN_PIPE, EXIT_INTERRUPT = 141, 130
@@ -76,8 +77,10 @@ def _step_json(name: str, r: Result) -> Dict[str, Any]:
 
 
 def _dump(obj: Any) -> None:
-    json.dump(obj, sys.stdout, indent=2, default=str, allow_nan=False)
-    sys.stdout.write("\n")
+    """Write strict JSON. The document is fully serialized before anything is
+    written, so a failure never leaves partial JSON on stdout."""
+    text = strictjson.dumps(obj, indent=2)
+    sys.stdout.write(text + "\n")
 
 
 def _emit(steps: List[Tuple[str, Result]], as_json: bool) -> None:
@@ -129,9 +132,10 @@ def _run_pipeline(args: argparse.Namespace, reg: Registry, ctx: Context) -> None
         try:
             result = agent.run(task, ctx)
         except AgentError as exc:
-            raise AgentError(f"{name}: {exc}") from exc
+            msg = describe_exception(exc).partition(": ")[2] or type_name(exc)
+            raise AgentError(f"{name}: {msg}") from exc
         except (Exception, SystemExit) as exc:  # SystemExit: a plugin must not end the process
-            raise AgentFailure(name, "exception", f"{type(exc).__name__}: {exc}", exc) from exc
+            raise AgentFailure(name, "exception", describe_exception(exc), exc) from exc
         result = validate_result(name, result)
         ctx.history.append((name, result))
         for w in result.warnings:
@@ -144,8 +148,15 @@ def _run_pipeline(args: argparse.Namespace, reg: Registry, ctx: Context) -> None
 
 
 def _error_json(ctx: Optional[Context], kind: str, message: str, agent: Optional[str] = None) -> None:
+    error = {"type": kind, "agent": agent, "message": message}
     steps = [_step_json(n, r) for n, r in ctx.history] if ctx else []
-    _dump({"ok": False, "error": {"type": kind, "agent": agent, "message": message}, "steps": steps})
+    try:
+        text = strictjson.dumps({"ok": False, "error": error, "steps": steps}, indent=2)
+    except strictjson.StrictJSONError:
+        # A completed step's data was mutated after validation; report without it.
+        text = strictjson.dumps({"ok": False, "error": error, "steps": [],
+                                 "steps_omitted": "not strict JSON"}, indent=2)
+    sys.stdout.write(text + "\n")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -190,6 +201,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             traceback.print_exception(type(exc.cause), exc.cause, exc.cause.__traceback__)
         elif exc.cause is not None:
             print("xx: rerun with --debug for a traceback", file=sys.stderr)
+        return EXIT_ERROR
+    except strictjson.StrictJSONError as exc:
+        # Data that passed validation became invalid before output (e.g. an
+        # agent kept and mutated a reference). Nothing was written to stdout.
+        msg = safe_text(f"output is not strict JSON: {exc}")
+        if as_json:
+            sys.stdout.write(strictjson.dumps(
+                {"ok": False, "error": {"type": "serialization", "agent": None, "message": msg},
+                 "steps": []}, indent=2) + "\n")
+        print(f"xx: {msg}", file=sys.stderr)
         return EXIT_ERROR
     except BrokenPipeError:
         try:  # downstream closed (e.g. `| head`): exit quietly

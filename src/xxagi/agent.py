@@ -13,12 +13,13 @@ Contract
 """
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
+from . import strictjson
 from .options import Option
+from .strictjson import has_lone_surrogate, type_name
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 MAX_OUTPUT_CHARS = 10_000_000
@@ -81,7 +82,7 @@ class Agent:
 def validate_agent_class(cls: Any) -> None:
     """Raise ValueError if `cls` does not satisfy the agent interface."""
     if not isinstance(cls, type) or not issubclass(cls, Agent):
-        raise ValueError(f"{cls!r} is not an Agent subclass")
+        raise ValueError(f"{type_name(cls)} object is not an Agent subclass")
     if not isinstance(cls.name, str) or not NAME_RE.match(cls.name):
         raise ValueError(f"{cls.__qualname__}: invalid agent name {cls.name!r} "
                          f"(must match {NAME_RE.pattern})")
@@ -109,27 +110,36 @@ def register(cls):
 
 
 def validate_result(agent: str, result: Any) -> Result:
-    """Return `result` if it honours the contract, else raise AgentFailure."""
+    """Return `result` if it honours the contract, else raise AgentFailure.
+
+    Uses exact type checks and `strictjson.check`, so no method or property
+    defined by the agent runs during validation. Validation itself can only
+    fail with AgentFailure.
+    """
 
     def bad(msg: str) -> AgentFailure:
         return AgentFailure(agent, "contract", msg)
 
-    if not isinstance(result, Result):
-        raise bad(f"run() returned {type(result).__name__}, expected Result")
-    if not isinstance(result.output, str):
-        raise bad(f"Result.output is {type(result.output).__name__}, expected str")
-    if len(result.output) > MAX_OUTPUT_CHARS:
+    if type(result) is not Result:  # subclasses could run code on attribute access
+        raise bad(f"run() returned {type_name(result)}, expected Result")
+    output, data, ok, warnings = result.output, result.data, result.ok, result.warnings
+    if type(output) is not str:
+        raise bad(f"Result.output is {type_name(output)}, expected str")
+    if len(output) > MAX_OUTPUT_CHARS:
         raise bad(f"Result.output exceeds {MAX_OUTPUT_CHARS} characters")
-    if not isinstance(result.ok, bool):
-        raise bad(f"Result.ok is {type(result.ok).__name__}, expected bool")
-    if not isinstance(result.data, dict):
-        raise bad(f"Result.data is {type(result.data).__name__}, expected dict")
-    if not isinstance(result.warnings, list) or not all(isinstance(w, str) for w in result.warnings):
+    if has_lone_surrogate(output):
+        raise bad("Result.output is not valid Unicode (lone surrogate)")
+    if type(ok) is not bool:
+        raise bad(f"Result.ok is {type_name(ok)}, expected bool")
+    if type(data) is not dict:
+        raise bad(f"Result.data is {type_name(data)}, expected dict")
+    if type(warnings) is not list or not all(type(w) is str for w in warnings):
         raise bad("Result.warnings must be a list of str")
     try:
-        json.dumps(result.data, allow_nan=False, default=str)
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise bad(f"Result.data is not JSON-serializable: {exc}") from None
+        strictjson.check(warnings, root="Result.warnings")
+        strictjson.check(data, root="Result.data")
+    except strictjson.StrictJSONError as exc:
+        raise bad(f"not strict JSON: {exc}") from None
     return result
 
 

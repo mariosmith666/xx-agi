@@ -1,12 +1,13 @@
 # xx-agi
 Specialized multi-agent architecture and implementation for advanced AI systems (XX-AGI). Includes Operator CLI, Researcher, Analyst, and related components.
 
-**Status: Stage 0.2 (hardening release). Experimental, not production-ready, not sandboxed.**
+**Status: Stage 0.2.1 (hardening release). Experimental, not production-ready, not sandboxed.**
 Read [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) before enabling any plugin.
 
 | Document | Contents |
 |---|---|
-| [docs/STAGE_0_2_REPORT.md](docs/STAGE_0_2_REPORT.md) | Audit findings, fixes, behavior changes, unresolved issues, next milestone |
+| [docs/STAGE_0_2_1_REPORT.md](docs/STAGE_0_2_1_REPORT.md) | Stage 0.2.1: strict JSON contract fix |
+| [docs/STAGE_0_2_REPORT.md](docs/STAGE_0_2_REPORT.md) | Stage 0.2: audit findings, fixes, behavior changes, unresolved issues, next milestone |
 | [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) | Permissions, plugin trust policy, filesystem rules, resource limits |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Modules, execution flow, agent contract, JSON shapes, exit codes |
 | [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md) | Exact test counts and runs per Python version |
@@ -90,13 +91,15 @@ class Summarizer(Agent):
 ```
 
 Plugins can't replace built-in agents. Duplicate names are refused, and a
-failing plugin never takes the built-ins down. See
+failing plugin never takes the built-ins down. `Result.data` must be strict
+JSON built from plain `dict`, `list`, `tuple`, `str`, `int`, `float`, `bool`
+and `None`. Anything else is rejected as a contract failure, never converted. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full result contract.
 
 ## Tests
 
 ```bash
-python -m unittest discover -s tests          # 150 tests
+python -m unittest discover -s tests          # 179 tests
 scripts/release_check.sh python3.9 python3.13 # compile, 3 consecutive runs, CLI smoke tests
 ```
 

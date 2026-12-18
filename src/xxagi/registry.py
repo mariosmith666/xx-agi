@@ -22,6 +22,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Set
 
 from .agent import NAME_RE, Agent, AgentError, AgentFailure, validate_agent_class
 from .sanitize import safe_text
+from .strictjson import describe_exception
 
 GROUP = "xxagi.agents"
 TRUST_ENV = "XXAGI_TRUSTED_PLUGINS"
@@ -72,7 +73,7 @@ class Registry:
         try:
             return self.agents[name]()
         except (Exception, SystemExit) as exc:
-            raise AgentFailure(name, "init", f"{type(exc).__name__}: {exc}", exc) from exc
+            raise AgentFailure(name, "init", describe_exception(exc), exc) from exc
 
 
 def _dist_name(ep: metadata.EntryPoint) -> str:
@@ -97,8 +98,8 @@ def load_registry(
         eps = (entry_points or _entry_points)(GROUP)
     except Exception as exc:  # broken package metadata must not break built-ins
         reg.plugins.append(PluginStatus("*", "", "", "failed",
-                                        f"trusted plugins unavailable: metadata error {exc}"
-                                        if trusted_set else f"metadata error {exc}"))
+                                        f"trusted plugins unavailable: metadata error {describe_exception(exc)}"
+                                        if trusted_set else f"metadata error {describe_exception(exc)}"))
         return reg
 
     by_name: Dict[str, List[metadata.EntryPoint]] = {}
@@ -134,12 +135,16 @@ def _load_one(reg: Registry, ep: metadata.EntryPoint, status: PluginStatus) -> N
     try:
         obj = ep.load()
     except (Exception, SystemExit) as exc:
-        status.status, status.detail = "failed", f"trusted, import error: {type(exc).__name__}: {exc}"
+        status.status, status.detail = "failed", f"trusted, import error: {describe_exception(exc)}"
         return
     try:
         validate_agent_class(obj)
     except ValueError as exc:
         status.status, status.detail = "rejected", f"trusted, invalid interface: {exc}"
+        return
+    except Exception as exc:  # e.g. a metaclass raising on attribute access
+        status.status, status.detail = "rejected", (
+            f"trusted, invalid interface: {describe_exception(exc)}")
         return
     if obj.name != ep.name:
         status.status, status.detail = "rejected", (

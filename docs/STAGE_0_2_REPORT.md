@@ -1,5 +1,8 @@
 # Stage 0.2 Report: Audit Remediation & Reliability Hardening
 
+> Historical record of the 0.2.0 release. The JSON contract described in §3
+> was tightened in 0.2.1. See [STAGE_0_2_1_REPORT.md](STAGE_0_2_1_REPORT.md).
+
 Version 0.2.0. Baseline: Stage 0.1 at `main` commit `791133c`.
 
 ## 1. Baseline

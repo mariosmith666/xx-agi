@@ -11,6 +11,21 @@ status=0
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 printf 'latency 12 ms\nthroughput 300 rps\nlatency 18 ms\n' > "$work/notes.txt"
+# A real installed plugin (dist-info metadata) that returns non-JSON data.
+mkdir -p "$work/site/badjson-0.1.dist-info"
+cat > "$work/site/badjson_plugin.py" <<'PY'
+from xxagi.agent import Agent, Result
+class BadStr:
+    def __str__(self):
+        raise RuntimeError("__str__ exploded")
+class BadJson(Agent):
+    name = "badjson"
+    description = "Returns data that is not strict JSON."
+    def run(self, task, ctx):
+        return Result("x", data={"nested": [{"obj": BadStr()}]})
+PY
+printf 'Metadata-Version: 2.1\nName: badjson\nVersion: 0.1\n' > "$work/site/badjson-0.1.dist-info/METADATA"
+printf '[xxagi.agents]\nbadjson = badjson_plugin:BadJson\n' > "$work/site/badjson-0.1.dist-info/entry_points.txt"
 
 for py in "$@"; do
   echo "=== $("$py" -c 'import platform; print(platform.python_implementation(), platform.python_version())') ($py)"
@@ -21,6 +36,9 @@ for py in "$@"; do
     echo "run $run: $(echo "$out" | grep -E '^Ran ') -> $(echo "$out" | tail -1) (exit $rc)"
     [ $rc -eq 0 ] || { status=1; echo "$out" | tail -30; }
   done
+  out=$("$py" -m unittest discover -s tests -p test_strict_json.py 2>&1); rc=$?
+  echo "strict JSON regression module: $(echo "$out" | grep -E '^Ran ') -> $(echo "$out" | tail -1) (exit $rc)"
+  [ $rc -eq 0 ] || status=1
   smoke() {  # expected-exit description command...
     local want=$1 desc=$2; shift 2
     "$@" >"$work/out" 2>"$work/err"; local got=$?
@@ -40,6 +58,13 @@ for py in "$@"; do
   smoke 2 "limit=0 rejected"         "$py" -m xxagi run researcher x --root "$work" -o limit=0
   smoke 2 "top=-1 rejected"          sh -c "echo a | '$py' -m xxagi run analyst -o top=-1 --json"
   json_ok && echo "smoke ok:   error JSON valid" || { echo "smoke FAIL: error JSON"; status=1; }
+  smoke 3 "plugin non-JSON data rejected" env PYTHONPATH="src:$work/site" XXAGI_TRUSTED_PLUGINS=badjson \
+        "$py" -m xxagi run badjson x --json
+  json_ok && echo "smoke ok:   contract-failure JSON valid" || { echo "smoke FAIL: contract-failure JSON"; status=1; }
+  if grep -q Traceback "$work/err"; then echo "smoke FAIL: traceback on stderr"; status=1
+  else echo "smoke ok:   no traceback"; fi
+  "$py" -c 'import json,sys; e=json.load(open(sys.argv[1]))["error"]; assert e["type"]=="agent_contract" and "unsupported type BadStr" in e["message"], e' "$work/out" \
+    && echo "smoke ok:   error classified agent_contract" || { echo "smoke FAIL: classification"; status=1; }
 done
 echo "=== overall: $([ $status -eq 0 ] && echo PASS || echo FAIL)"
 exit $status

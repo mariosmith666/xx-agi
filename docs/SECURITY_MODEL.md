@@ -1,4 +1,4 @@
-# XX-AGI Security Model (Stage 0.2)
+# XX-AGI Security Model (Stage 0.2.1)
 
 This document states what XX-AGI does and does not protect against. It
 is not a claim that the project is secure against malicious code. It is
@@ -119,8 +119,15 @@ can contain terminal escape sequences or deceptive Unicode. Before printing,
   ("Trojan Source").
 - Lone surrogates from undecodable file-name bytes, shown as `\udcNN`.
 
-JSON output is produced with `allow_nan=False`, so it never contains the
-non-standard tokens `NaN` or `Infinity`.
+JSON output is strict (since 0.2.1). Agent results are checked by
+`xxagi.strictjson` using exact type checks. No `default=str` conversion is
+done, so unsupported objects are rejected instead of being turned into
+strings like `<Foo object at 0x…>`. The check never invokes `__str__`,
+`__repr__`, properties or metaclass hooks of agent-supplied values. Before
+0.2.1, an object with a failing `__str__` could crash the CLI with an
+uncaught exception. Output never contains `NaN`, `Infinity`, non-string
+keys or invalid Unicode. Exception messages from agent code are formatted
+with `describe_exception()`, which tolerates a failing `__str__`.
 
 ## 5. Resource limits
 

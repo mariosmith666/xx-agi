@@ -152,6 +152,25 @@ class InterfaceValidationTest(PluginTest):
     def test_import_time_sys_exit(self):
         self.assert_rejected("import sys\nsys.exit(7)\n", "SystemExit")
 
+    def test_metaclass_raising_on_attribute_access_is_contained(self):
+        # Stage 0.2.0: the RuntimeError escaped load_registry and crashed every command.
+        class Meta(type):
+            def __getattribute__(cls, item):
+                if item == "name":
+                    raise RuntimeError("metaclass exploded")
+                return type.__getattribute__(cls, item)
+
+        class Sneaky(Agent, metaclass=Meta):
+            def run(self, task, ctx):
+                return Result("x")
+
+        ep = FakeEP("sneaky", loader=lambda: Sneaky)
+        code, out, err = run_cli("run", "analyst", "alpha alpha", eps=[ep], env={TRUST: "sneaky"})
+        self.assertEqual(code, 0)
+        self.assertIn("top: alpha(2)", out)
+        self.assertIn("trusted plugin 'sneaky' rejected", err)
+        self.assertIn("RuntimeError: metaclass exploded", err)
+
     def test_register_decorator_validates(self):
         with self.assertRaises(ValueError):
             @register
@@ -213,7 +232,7 @@ class PluginRuntimeTest(PluginTest):
             "return Result(output=5)": "Result.output is int",
             "return Result('x', data=[1])": "Result.data is list",
             "return Result('x', ok='yes')": "Result.ok is str",
-            "return Result('x', data={'v': float('nan')})": "not JSON-serializable",
+            "return Result('x', data={'v': float('nan')})": "non-finite float nan",
             "return Result('x', warnings='careful')": "Result.warnings must be a list",
         }
         for stmt, fragment in cases.items():

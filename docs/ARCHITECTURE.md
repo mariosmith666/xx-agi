@@ -1,4 +1,4 @@
-# XX-AGI Architecture (Stage 0.2)
+# XX-AGI Architecture (Stage 0.2.1)
 
 ## Layout
 
@@ -12,11 +12,12 @@ src/xxagi/
   registry.py        built-ins + trusted plugins; entry-point compatibility (3.9–3.13)
   fs.py              bounded, symlink-aware discovery and safe file reads
   sanitize.py        escaping of untrusted text before printing
+  strictjson.py      strict JSON validation and serialization (no default= hook)
   agents/
     __init__.py      BUILTIN_AGENTS
     researcher.py    keyword search over files under --root
     analyst.py       text and number statistics
-tests/               150 unittest tests (standard library only)
+tests/               179 unittest tests (standard library only)
 scripts/release_check.sh
 ```
 
@@ -63,10 +64,24 @@ class MyAgent(Agent):
 
 | Field | Type | Meaning |
 |---|---|---|
-| `Result.output` | `str` (≤ 10M chars) | Human-readable output; the input to the next agent |
-| `Result.data` | `dict`, JSON-serializable, no NaN/Infinity | Structured output for `--json` |
+| `Result.output` | `str` (≤ 10M chars, valid Unicode) | Human-readable output; the input to the next agent |
+| `Result.data` | `dict`, strict JSON (see below) | Structured output for `--json` |
 | `Result.ok` | `bool` | `False`: ran correctly but found nothing; stops the pipeline (exit 1) |
 | `Result.warnings` | `list[str]` | Printed (escaped) to stderr as `xx: warning: <agent>: ...` |
+
+`run()` must return an instance of `Result` itself, not a subclass. Every
+field must have the exact built-in type listed above.
+
+**Strict JSON** (`src/xxagi/strictjson.py`, since 0.2.1): `data` and
+`warnings` may contain only exact `dict` (with `str` keys), `list`, `tuple`,
+`str` (no lone surrogates), `int` (≤ 4096 bits), finite `float`, `bool` and
+`None`. Nesting is limited to 64 levels and the total to 1,000,000 values,
+with no reference cycles. Subclasses (`str` subclasses, `IntEnum`,
+`OrderedDict`, ...) and every other type are rejected. Nothing is converted:
+there's no `default=str`. Validation never calls a method or property of the
+checked values, so agent code can't run, or crash the CLI, during validation
+or serialization. A violation is an `agent_contract` failure naming the exact
+location, e.g. `Result.data['a'][0]['b']: unsupported type set`.
 
 Errors: raise `AgentError` (or `ConfigError`) for bad input (exit 2). Any
 other exception is reported as an agent failure (exit 3). `--debug` prints
@@ -101,8 +116,12 @@ float range is `null`, with a warning.
   success shape. The last step has `"ok": false`, or empty `output`.
 - `--json`, error: `{"ok": false, "error": {"type", "agent", "message"}, "steps": [...]}`,
   where `type` is `usage`, `config`, `agent_init`, `agent_exception`,
-  `agent_contract` or `os_error`, and `steps` holds the steps completed
-  before the error.
+  `agent_contract`, `serialization` or `os_error`, and `steps` holds the steps
+  completed before the error.
+- JSON is always fully serialized, and strictly re-validated, before anything
+  is written. If an agent mutates already-validated data so that it's no
+  longer strict JSON, the result is a `serialization` error (exit 3) and
+  stdout holds only that error document.
 
 Exit codes: `0` ok, `1` no result or empty intermediate output, `2` usage or
 configuration error, `3` agent failure or OS error, `130` interrupted,
