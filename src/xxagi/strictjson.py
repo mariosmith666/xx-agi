@@ -43,6 +43,9 @@ MAX_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB; see docs/SECURITY_MODEL.md §5
 
 MAX_MESSAGE_CHARS = 2000  # cap on agent-supplied exception text in error output
 _LOG10_2 = math.log10(2)
+_JSON_WS = " \t\n\r"
+_MAX_INDENT = 8
+_MAX_SEPARATOR_CHARS = 5
 _REFUSED_KWARGS = ("default", "cls", "allow_nan", "ensure_ascii", "check_circular")
 
 
@@ -119,10 +122,72 @@ def utf8_len(s: str, limit: int) -> int:
         return -1
 
 
-def _int_digits_lower_bound(v: int) -> int:
-    bits = v.bit_length()
-    digits = int((bits - 1) * _LOG10_2) + 1 if bits else 1
+def _int_decimal_digits(v: int) -> int:
+    """Return the exact decimal digit count without converting the int to str.
+
+    Values are already bounded by MAX_INT_BITS before this helper is called,
+    so the largest power constructed is small (about 1,234 decimal digits).
+    The logarithm supplies a close estimate; integer comparisons correct any
+    floating-point rounding at powers-of-ten boundaries.
+    """
+    n = -v if v < 0 else v
+    if n == 0:
+        return 1 + (1 if v < 0 else 0)
+    digits = int((n.bit_length() - 1) * _LOG10_2) + 1
+    while n >= 10 ** digits:
+        digits += 1
+    while n < 10 ** (digits - 1):
+        digits -= 1
     return digits + (1 if v < 0 else 0)
+
+
+def _validated_limit(max_bytes: Optional[int]) -> int:
+    """Validate a caller-supplied byte budget without accepting bools."""
+    if max_bytes is None:
+        return MAX_JSON_BYTES
+    if type(max_bytes) is not int:
+        raise TypeError("max_bytes must be an exact int")
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    if max_bytes > MAX_JSON_BYTES:
+        raise ValueError(f"max_bytes cannot exceed MAX_JSON_BYTES ({MAX_JSON_BYTES})")
+    return max_bytes
+
+
+def _validate_encoder_options(kw: dict) -> None:
+    """Restrict formatting options to bounded RFC 8259 whitespace forms."""
+    indent = kw.get("indent", None)
+    if indent is not None:
+        if type(indent) is int:
+            if not 0 <= indent <= _MAX_INDENT:
+                raise ValueError(f"indent integer must be between 0 and {_MAX_INDENT}")
+        elif type(indent) is str:
+            if len(indent) > _MAX_INDENT or any(ch not in _JSON_WS for ch in indent):
+                raise ValueError("indent string must contain at most 8 JSON whitespace characters")
+        else:
+            raise TypeError("indent must be None, an exact int, or an exact str")
+
+    separators = kw.get("separators", None)
+    if separators is not None:
+        if type(separators) is not tuple or len(separators) != 2:
+            raise TypeError("separators must be an exact 2-tuple of strings")
+        item, key = separators
+        if type(item) is not str or type(key) is not str:
+            raise TypeError("separators must be an exact 2-tuple of strings")
+        if (not item.startswith(",") or len(item) > _MAX_SEPARATOR_CHARS
+                or any(ch not in _JSON_WS for ch in item[1:])):
+            raise ValueError("item separator must be a comma followed by JSON whitespace")
+        if (not key.startswith(":") or len(key) > _MAX_SEPARATOR_CHARS
+                or any(ch not in _JSON_WS for ch in key[1:])):
+            raise ValueError("key separator must be a colon followed by JSON whitespace")
+
+    if "sort_keys" in kw and type(kw["sort_keys"]) is not bool:
+        raise TypeError("sort_keys must be an exact bool")
+    if "skipkeys" in kw:
+        if type(kw["skipkeys"]) is not bool:
+            raise TypeError("skipkeys must be an exact bool")
+        if kw["skipkeys"]:
+            raise ValueError("skipkeys=True is not permitted by strict JSON")
 
 
 def check(value: Any, root: str = "$", max_bytes: Optional[int] = None) -> int:
@@ -131,7 +196,7 @@ def check(value: Any, root: str = "$", max_bytes: Optional[int] = None) -> int:
     Returns the compact serialized size in UTF-8 bytes (a lower bound on the
     size of any serialization of `value`).
     """
-    limit = MAX_JSON_BYTES if max_bytes is None else max_bytes
+    limit = _validated_limit(max_bytes)
     max_nodes, max_depth, max_bits = MAX_NODES, MAX_DEPTH, MAX_INT_BITS
     # One frame per open container: [iterator, is_dict, key/index of the
     # child being visited (None before the first child or while a key is
@@ -170,7 +235,7 @@ def check(value: Any, root: str = "$", max_bytes: Optional[int] = None) -> int:
             elif t is int:
                 if v.bit_length() > max_bits:
                     raise StrictJSONError(where(), f"integer larger than {max_bits} bits")
-                size += _int_digits_lower_bound(v)
+                size += _int_decimal_digits(v)
             elif t is bool:
                 size += 4 if v else 5
             elif t is type(None):
@@ -235,15 +300,19 @@ def dumps(value: Any, *, max_bytes: Optional[int] = None, **kw: Any) -> str:
 
     The output is ASCII (`ensure_ascii=True`), so its length in characters is
     its size in UTF-8 bytes. It's produced incrementally and abandoned as
-    soon as it would exceed the limit, so the buffered output never exceeds
-    the limit by more than one chunk, and a partial document is never
-    returned. Accepts `indent`, `separators` and `sort_keys`. Refuses every
-    option that could convert values or relax the checks.
+    soon as it would exceed the limit, so a partial document is never
+    returned. Formatting is deliberately bounded: indentation is at most
+    eight JSON-whitespace characters per level, separators are a comma or
+    colon followed by at most four JSON-whitespace characters, and
+    `sort_keys` must be an exact bool. `max_bytes` must be a positive exact
+    int no larger than MAX_JSON_BYTES. Options that could convert values or
+    relax the checks are refused.
     """
     for name in _REFUSED_KWARGS:
         if name in kw:
             raise TypeError(f"strictjson.dumps does not accept {name}=")
-    limit = MAX_JSON_BYTES if max_bytes is None else max_bytes
+    limit = _validated_limit(max_bytes)
+    _validate_encoder_options(kw)
     check(value, max_bytes=limit)
     encoder = _StrictEncoder(allow_nan=False, ensure_ascii=True, **kw)
     chunks: List[str] = []

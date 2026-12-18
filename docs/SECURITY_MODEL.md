@@ -1,4 +1,4 @@
-# XX-AGI Security Model (Stage 0.2.2)
+# XX-AGI Security Model (Stage 0.2.2.1)
 
 This document states what XX-AGI does and does not protect against. It
 is not a claim that the project is secure against malicious code. It is
@@ -180,7 +180,16 @@ avoids a new configuration path.
    as the total would pass the limit. Nothing is returned or written unless
    the whole document fits. Options that could convert values or relax the
    checks (`default`, `cls`, `allow_nan`, `ensure_ascii`, `check_circular`)
-   are refused.
+   are refused. Formatting options are validated before encoder creation:
+   integer indentation is at most 8 spaces per level, indentation strings contain only JSON
+   whitespace and are at most 8 characters, separators are bounded comma/
+   colon forms with at most 4 trailing JSON-whitespace characters, and
+   `sort_keys` must be an exact bool. `max_bytes` must be a positive exact
+   integer no greater than the global 16 MiB ceiling. `skipkeys=True` is
+   refused.
+4. Integer size accounting is exact: the decimal digit count is computed
+   with bounded integer comparisons rather than `str(int)`, avoiding both
+   approximation errors and Python's configurable integer-to-string limit.
 
 **Errors.** Oversized agent data → `agent_contract` (exit 3). Oversized
 `--json` document → `serialization` (exit 3), and stdout holds only the

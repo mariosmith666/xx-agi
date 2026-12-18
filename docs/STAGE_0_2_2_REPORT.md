@@ -1,5 +1,7 @@
 # Stage 0.2.2 Report: Strict JSON Resource-Bound Hardening
 
+> **Historical (superseded by 0.2.2.1).** The integer part of the compact size in 0.2.2 was a lower bound that under-counted, so the "compact serialized size" in §2 was not exact for integers. The final serialized-size check was exact. See [STAGE_0_2_2_1_REPORT.md](STAGE_0_2_2_1_REPORT.md).
+
 Version 0.2.2. Branch `claude/stage-0.2.2-json-resource-bounds`. Baseline:
 `XX-AGI-Stage-0.2.1-JSON-Hardening.zip` (SHA-256
 `824865c254316abe7a2321534aa5f6ad0773b2847b3a71fdd75aaa80b2deb50c`, verified),

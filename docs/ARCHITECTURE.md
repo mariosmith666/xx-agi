@@ -1,4 +1,4 @@
-# XX-AGI Architecture (Stage 0.2.2)
+# XX-AGI Architecture (Stage 0.2.2.1)
 
 ## Layout
 
@@ -17,7 +17,7 @@ src/xxagi/
     __init__.py      BUILTIN_AGENTS
     researcher.py    keyword search over files under --root
     analyst.py       text and number statistics
-tests/               221 unittest tests (standard library only)
+tests/               238 unittest tests (standard library only)
 scripts/release_check.sh
 ```
 
@@ -88,7 +88,13 @@ location, e.g. `Result.data['a'][0]['b']: unsupported type set`.
 string and key is counted, at every nesting level, and shared references
 count once per occurrence. The validator walks one value at a time from a
 stack of iterators, so it uses memory proportional to nesting depth (≤ 64),
-not to container size. It stops at the first limit crossed. Error
+not to container size. It stops at the first limit crossed. Integer decimal
+length is calculated exactly using bounded integer arithmetic, without
+converting the integer to text. `dumps()` also validates its formatting
+options before creating the encoder: indentation per nesting level is at most
+8 spaces (integer form) or 8 JSON-whitespace characters (string form), separators must be a comma/colon followed by
+at most 4 JSON-whitespace characters, `sort_keys` must be an exact bool, and
+`max_bytes` must be a positive exact integer no greater than 16 MiB. Error
 messages:
 
 | Cause | Message (after `not strict JSON: `) |

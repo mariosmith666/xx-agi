@@ -1,11 +1,12 @@
 # xx-agi
 Specialized multi-agent architecture and implementation for advanced AI systems (XX-AGI). Includes Operator CLI, Researcher, Analyst, and related components.
 
-**Status: Stage 0.2.2 (hardening release). Experimental, not production-ready, not sandboxed.**
+**Status: Stage 0.2.2.1 (hardening release). Experimental, not production-ready, not sandboxed.**
 Read [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) before enabling any plugin.
 
 | Document | Contents |
 |---|---|
+| [docs/STAGE_0_2_2_1_REPORT.md](docs/STAGE_0_2_2_1_REPORT.md) | Stage 0.2.2.1: bounded serializer options, exact integer sizes |
 | [docs/STAGE_0_2_2_REPORT.md](docs/STAGE_0_2_2_REPORT.md) | Stage 0.2.2: strict JSON resource bounds (16 MiB limit) |
 | [docs/STAGE_0_2_1_REPORT.md](docs/STAGE_0_2_1_REPORT.md) | Stage 0.2.1: strict JSON contract fix |
 | [docs/STAGE_0_2_REPORT.md](docs/STAGE_0_2_REPORT.md) | Stage 0.2: audit findings, fixes, behavior changes, unresolved issues, next milestone |
@@ -113,7 +114,7 @@ and `None`. Anything else is rejected as a contract failure, never converted. Se
 ## Tests
 
 ```bash
-python -m unittest discover -s tests          # 221 tests
+python -m unittest discover -s tests          # 238 tests
 scripts/release_check.sh python3.9 python3.13 # compile, 3 consecutive runs, CLI smoke tests
 ```
 
