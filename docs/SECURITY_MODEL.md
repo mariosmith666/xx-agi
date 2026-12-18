@@ -1,0 +1,140 @@
+# XX-AGI Security Model (Stage 0.2)
+
+This document states what XX-AGI does and does not protect against. It
+is not a claim that the project is secure against malicious code. It is
+**not sandboxed** and **not production-ready**.
+
+## 1. What the process can do
+
+| Capability | Built-in agents | Trusted plugins |
+|---|---|---|
+| Read files | Researcher only, under `--root`, regular files ≤ 2 MB | Anything the user can read |
+| Write or modify files | No | Anything the user can write |
+| Run shell commands or subprocesses | No | Yes |
+| Network access | No | Yes |
+| Background execution | No | Yes (threads, processes) |
+| Modify XX-AGI itself | No | Yes (monkeypatching at import) |
+| Privilege escalation | No (runs as the invoking user) | No more than any code the user runs |
+
+The built-in agents use only the Python standard library. They don't open
+sockets, spawn processes or write files. Nothing runs in the background and
+nothing persists between invocations.
+
+## 2. Plugin trust policy
+
+**A Python plugin executes with the full permissions of the process that
+loads it.** Loading through `importlib.metadata` entry points gives no
+isolation of any kind. XX-AGI doesn't try to sandbox plugins in-process,
+because no in-process Python sandbox is reliable.
+
+Policy, as implemented in `src/xxagi/registry.py`:
+
+1. **Discovery does not execute code.** Plugins (entry points in the
+   `xxagi.agents` group) are listed from installed-package metadata without
+   being imported.
+2. **Default deny.** A plugin is imported only if its entry-point name is in
+   the `XXAGI_TRUSTED_PLUGINS` environment variable (comma-separated). All
+   other plugins are listed by `xx plugins` as `untrusted` and never imported.
+3. **Built-ins can't be replaced.** A plugin whose name matches a built-in
+   agent is rejected and never imported, even if trusted.
+4. **Ambiguous names are refused.** If more than one installed entry point
+   uses the same name, none of them is loaded.
+5. **Validated interface.** After import, the object must be an `Agent`
+   subclass with a valid `name` that equals its entry-point name, a string
+   `description`, an implemented `run()`, and an `options` dict of `Option`
+   objects. Anything else is rejected.
+6. **Failures are contained to the plugin.** Import errors (including
+   `SystemExit`), validation errors, constructor errors, exceptions in
+   `run()`, and results that break the contract are reported with the agent
+   name. Built-in agents keep working. A trusted plugin that fails to load
+   produces a warning on every invocation.
+7. **Output is treated as untrusted.** Plugin descriptions, warnings and
+   error text are escaped before printing (see §4).
+
+What "trusted" means: you've decided to run that package's code as
+yourself. Only trust plugins you'd be willing to run as a standalone
+script.
+
+What the policy does **not** protect against:
+
+- A trusted plugin doing anything harmful. It's ordinary code with your
+  permissions.
+- Name substitution: trust is keyed by entry-point name. If the trusted
+  package is uninstalled and another package that provides the same name is
+  installed, the new package is loaded. Pinning to a distribution name or
+  hash is future work. Python 3.9 doesn't expose `EntryPoint.dist`.
+- Code that runs at *install* time (`pip install` of a malicious package).
+
+**Future security requirement (not in Stage 0.2):** run untrusted plugins in
+a separate OS process with reduced privileges (separate user, seccomp,
+container or similar) and a narrow, serialized request/response protocol.
+
+## 3. Filesystem behavior (Researcher)
+
+Implemented in `src/xxagi/fs.py`:
+
+- The search root is resolved once with `realpath`. A root given as a
+  symlink is resolved and accepted (the user chose it explicitly).
+- **Symlinks are not followed by default** (`-o symlinks=skip`). Each skipped
+  link is counted in `data.skipped.symlink` and a warning is printed.
+- `-o symlinks=inside` follows a link only if its fully resolved target is
+  inside the root. Links that resolve outside are refused, listed in a
+  warning and counted in `data.skipped.symlink_outside_root`. Directory loops
+  are detected by `(st_dev, st_ino)`.
+- Only regular files are read. FIFOs, sockets and device files are skipped,
+  so a named pipe can't block the scan.
+- Files are opened with `O_NOFOLLOW | O_NONBLOCK`, then checked with `fstat`
+  on the open descriptor. A file swapped for a symlink after discovery is
+  refused (`ELOOP`) and reported in `data.errors`.
+- **Linux only:** after opening, the descriptor's real path
+  (`/proc/self/fd/N`) is checked against the root. This also defeats a
+  parent *directory* swapped for a symlink between discovery and open.
+- Files over 2,000,000 bytes, and files with a NUL byte in their first 8 KiB
+  (treated as binary), are skipped and counted.
+- Permission errors, vanished files and unreadable directories are recorded
+  in `data.errors` (first 100) and `data.errors_total`, with a warning on
+  stderr. They're never silently dropped.
+- `.git`, `.hg`, `.svn`, `node_modules`, `__pycache__`, `.venv` and `venv`
+  are not descended into.
+
+Residual filesystem risks:
+
+- **Hard links** to files outside the root can't be told apart from
+  ordinary files and are read. This requires someone who can create files
+  inside the root on the same filesystem.
+- On **macOS and Windows** there's no post-open path check, so a parent
+  directory swapped for a symlink during a scan (a race) could expose a file
+  outside the root. Windows junctions and reparse points aren't specifically
+  handled. Neither platform has been tested.
+- Bind mounts inside the root are followed like ordinary directories.
+
+## 4. Output safety
+
+File names, file contents, plugin descriptions, warnings and error messages
+can contain terminal escape sequences or deceptive Unicode. Before printing,
+`xxagi.sanitize.safe_text` escapes:
+
+- C0/C1 control characters (keeping TAB in content), shown as `\xNN`.
+- Unicode bidirectional overrides U+202A–U+202E and U+2066–U+2069
+  ("Trojan Source").
+- Lone surrogates from undecodable file-name bytes, shown as `\udcNN`.
+
+JSON output is produced with `allow_nan=False`, so it never contains the
+non-standard tokens `NaN` or `Infinity`.
+
+## 5. Resource limits
+
+| Limit | Value | Where |
+|---|---|---|
+| Input (argument or stdin) | 10,000,000 bytes | `cli.MAX_INPUT_BYTES` |
+| Agent output passed downstream | 10,000,000 characters | `agent.MAX_OUTPUT_CHARS` |
+| Agents per pipeline | 16 | `cli.MAX_PIPELINE` |
+| Researcher `limit` | 1–10,000 (default 50) | option |
+| Researcher search terms | 32 | `researcher.MAX_TERMS` |
+| Researcher file size | 2,000,000 bytes | `fs.MAX_FILE_BYTES` |
+| Researcher line excerpt | 300 characters | `researcher.MAX_LINE_CHARS` |
+| Analyst `top` | 0–1,000 (default 10) | option |
+| Analyst numbers analyzed | 1,000,000 | `analyst.MAX_NUMBERS` |
+
+Not limited: total number of files or total time of a Researcher scan
+across a very large tree. Use a narrow `--root`.

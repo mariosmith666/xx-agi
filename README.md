@@ -1,56 +1,104 @@
 # xx-agi
 Specialized multi-agent architecture and implementation for advanced AI systems (XX-AGI). Includes Operator CLI, Researcher, Analyst, and related components.
 
-## Operator CLI
+**Status: Stage 0.2 (hardening release). Experimental, not production-ready, not sandboxed.**
+Read [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) before enabling any plugin.
 
-Pure Python standard library, no runtime dependencies, fully offline. Python 3.9+.
+| Document | Contents |
+|---|---|
+| [docs/STAGE_0_2_REPORT.md](docs/STAGE_0_2_REPORT.md) | Audit findings, fixes, behavior changes, unresolved issues, next milestone |
+| [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) | Permissions, plugin trust policy, filesystem rules, resource limits |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Modules, execution flow, agent contract, JSON shapes, exit codes |
+| [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md) | Exact test counts and runs per Python version |
+
+## Install
+
+Requires CPython 3.9 or newer. Tested on 3.9, 3.10, 3.11, 3.12 and 3.13 on
+Linux. No runtime dependencies.
 
 ```bash
 pip install -e .
-xx agents                                        # list agents
-xx run researcher latency timeout --root ./logs  # lines containing ALL terms
-cat report.txt | xx run analyst                  # counts, top terms, numeric stats
-xx pipe researcher,analyst latency --root ./logs # chain: each output feeds the next
-xx run researcher error -o limit=20 --json       # agent options + JSON output
 ```
 
-Without installing: `PYTHONPATH=src python -m xxagi agents`.
+Or run without installing:
 
-Exit codes: `0` ok, `1` agent ran but found nothing, `2` usage error, `3` runtime error.
-
-### Agents
-
-| Agent | Input | Options |
-|---|---|---|
-| `researcher` | search terms (case-insensitive AND) | `limit` (default 50); `--root` sets the tree to search. Skips VCS/venv dirs, binaries, files > 2 MB. |
-| `analyst` | text (arg, stdin, or upstream agent) | `top` (default 10) |
-
-### Adding an agent
-
-```python
-from xxagi.agent import Agent, Context, Result, register
-
-@register
-class Summarizer(Agent):
-    name = "summarizer"
-    description = "One-line description shown by `xx agents`."
-
-    def run(self, task: str, ctx: Context) -> Result:
-        return Result(output=task[:200], data={"chars": len(task)})
+```bash
+PYTHONPATH=src python -m xxagi agents
 ```
 
-Built-in: add the module under `src/xxagi/agents/` and import it in `agents/__init__.py`.
-External package: expose the class under the `xxagi.agents` entry-point group:
+## Usage
+
+```bash
+xx agents                                         # agents and their options
+xx plugins                                        # discovered plugins and trust status
+xx run researcher latency timeout --root ./logs   # lines containing ALL terms
+cat report.txt | xx run analyst                   # counts, top terms, number stats
+xx pipe researcher,analyst latency --root ./logs  # chain: each output feeds the next
+xx run researcher error -o limit=20 --json        # options and JSON output
+xx run researcher todo -o symlinks=inside         # follow symlinks that stay inside --root
+xx --debug run myplugin x                         # traceback if an agent crashes
+```
+
+Exit codes: `0` ok, `1` no result, `2` usage or configuration error, `3`
+agent failure or OS error, `130` interrupted, `141` output pipe closed.
+
+### Option rules
+
+Every `-o KEY=VALUE` is validated before any agent runs. A key no agent in
+the chain declares, a malformed value, a value out of range, or a repeated
+key is rejected with exit code `2`.
+
+| Agent | Option | Accepts | Default | Notes |
+|---|---|---|---|---|
+| researcher | `limit` | integer 1–10000 | 50 | `0` and negatives are rejected; `truncated: true` means the limit was reached |
+| researcher | `symlinks` | `skip` or `inside` | `skip` | `inside` follows links whose target is inside `--root` |
+| analyst | `top` | integer 0–1000 | 10 | `0` turns off the top-terms list |
+
+Integers must be plain decimal (`5`, `+5`, `05`). `1.5`, `1e3`, `0x10`, values
+with spaces, and non-ASCII digits are rejected.
+
+## Plugins
+
+Plugins are packages exposing an `Agent` subclass in the `xxagi.agents`
+entry-point group. **A plugin runs with your full user permissions. There is
+no sandbox.** Plugins are discovered without being imported, and none is
+loaded unless you list it explicitly:
+
+```bash
+export XXAGI_TRUSTED_PLUGINS=summarizer,translator
+```
 
 ```toml
+# the plugin's pyproject.toml
 [project.entry-points."xxagi.agents"]
 summarizer = "mypkg.summarizer:Summarizer"
 ```
 
-Raise `xxagi.agent.AgentError` for expected failures; return `Result(ok=False)` to stop a pipeline.
+```python
+from xxagi.agent import Agent, AgentError, Context, Result
+from xxagi.options import IntOption
+
+class Summarizer(Agent):
+    name = "summarizer"                  # must equal the entry-point name
+    description = "First N characters."
+    options = {"chars": IntOption(200, 1, 10_000, "characters to keep")}
+
+    def run(self, task: str, ctx: Context) -> Result:
+        if not task.strip():
+            raise AgentError("summarizer needs input")   # exit 2
+        return Result(output=task[: self.option(ctx, "chars")])
+```
+
+Plugins can't replace built-in agents. Duplicate names are refused, and a
+failing plugin never takes the built-ins down. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full result contract.
 
 ## Tests
 
 ```bash
-python -m unittest discover -s tests
+python -m unittest discover -s tests          # 150 tests
+scripts/release_check.sh python3.9 python3.13 # compile, 3 consecutive runs, CLI smoke tests
 ```
+
+One test (real `chmod 000`) is skipped when run as root, because root
+ignores file permissions. Run as a normal user to include it.
