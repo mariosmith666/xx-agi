@@ -235,7 +235,51 @@ FAILED (failures=30, errors=23)
 
 ## Fresh installation from the extracted release ZIP
 
-See the section appended below (run after the archive was built).
+The release archive (commit 8d8718f, built with `git archive`) was unzipped
+into an empty directory. A new virtual environment was created per
+interpreter and `pip install <extracted dir>` was run. Commands ran from
+outside the source tree with `python -I`, so the installed copy was
+imported. Then `scripts/release_check.sh` ran from the extracted tree. The
+only file changed after that archive is this one (TEST_RESULTS.md), which
+records these results.
+
+```
+== CPython 3.9.25: new venv, pip install <extracted ZIP>: exit 0
+$ xx --version
+xx 0.2.2.1
+$ xx run --json analyst 'a b 3 4'
+valid JSON, ok = True
+import from venv: 0.2.2.1 True
+== CPython 3.13.18: new venv, pip install <extracted ZIP>: exit 0
+$ xx --version
+xx 0.2.2.1
+$ xx run --json analyst 'a b 3 4'
+valid JSON, ok = True
+import from venv: 0.2.2.1 True
+== release_check.sh from the extracted tree (CPython 3.9.25 and 3.13.18)
+release_check exit: 0
+smoke ok lines: 42
+```
+
+release_check.sh per-run lines from the extracted tree:
+
+```
+=== CPython 3.9.25 (/root/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9)
+run 1: Ran 238 tests in 5.994s -> OK (skipped=1) (exit 0)
+run 2: Ran 238 tests in 6.087s -> OK (skipped=1) (exit 0)
+run 3: Ran 238 tests in 6.188s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 0.111s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 4.299s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.005s -> OK (exit 0)
+=== CPython 3.13.18 (python3.13)
+run 1: Ran 238 tests in 12.401s -> OK (skipped=1) (exit 0)
+run 2: Ran 238 tests in 11.879s -> OK (skipped=1) (exit 0)
+run 3: Ran 238 tests in 12.517s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 0.077s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 11.502s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.003s -> OK (exit 0)
+=== overall: PASS
+```
 
 ## Reproduce
 
