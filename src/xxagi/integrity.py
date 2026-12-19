@@ -210,10 +210,10 @@ def parse_manifest(data: bytes, expected_name: str) -> Manifest:
                                             else f"has unknown field(s) "
                                                  f"{', '.join(sorted(map(str, extra)))[:200]}"))
     if type(obj["manifest_version"]) is not int or obj["manifest_version"] != MANIFEST_VERSION:
-        raise IntegrityError(f"unsupported manifest_version {str(obj['manifest_version'])[:20]!r} "
+        raise IntegrityError(f"unsupported manifest_version {repr(obj['manifest_version'])[:20]} "
                              f"(supported: {MANIFEST_VERSION})")
     if type(obj["plugin_api"]) is not int or obj["plugin_api"] not in SUPPORTED_PLUGIN_API:
-        raise IntegrityError(f"unsupported plugin_api {str(obj['plugin_api'])[:20]!r} "
+        raise IntegrityError(f"unsupported plugin_api {repr(obj['plugin_api'])[:20]} "
                              f"(supported: {', '.join(map(str, SUPPORTED_PLUGIN_API))})")
     plugins = obj["plugins"]
     if type(plugins) is not dict or not 0 < len(plugins) <= MAX_MANIFEST_PLUGINS:

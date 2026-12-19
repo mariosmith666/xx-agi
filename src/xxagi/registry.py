@@ -337,6 +337,10 @@ class Registry:
                 raise AgentError(message)
             mapped = {"import": "init", "interface": "init", "request": "protocol"}.get(kind, kind)
             raise AgentFailure(entry.name, mapped, message, diagnostics=reply.diagnostics)
+        expected = "describe" if op == "describe" else "result"
+        if expected not in resp:
+            raise AgentFailure(entry.name, "protocol", f"malformed worker response: expected "
+                                                       f"{expected} for {op}", diagnostics=reply.diagnostics)
         return reply
 
     def _record(self, entry: PluginEntry, kind: Optional[str], message: str) -> None:
