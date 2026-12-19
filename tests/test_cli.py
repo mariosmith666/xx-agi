@@ -9,6 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from xxagi import registry  # noqa: E402
 from xxagi.cli import main  # noqa: E402
 
 
@@ -16,7 +17,8 @@ def run(*argv, stdin=None):
     out, err = io.StringIO(), io.StringIO()
     fake_in = io.StringIO(stdin) if stdin is not None else io.StringIO("")
     fake_in.isatty = lambda: stdin is None  # type: ignore[method-assign]
-    with mock.patch.object(sys, "stdin", fake_in), redirect_stdout(out), redirect_stderr(err):
+    with mock.patch.object(sys, "stdin", fake_in), redirect_stdout(out), redirect_stderr(err), \
+            mock.patch.object(registry, "_entry_points", lambda group: []):
         code = main(list(argv))
     return code, out.getvalue(), err.getvalue()
 
@@ -95,8 +97,10 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 2)
 
     def test_non_integer_option_is_error(self):
+        # Stage 0.1 returned 3 (runtime error); Stage 0.2 validates options
+        # up front and reports a configuration error (2).
         code, _, err = run("run", "analyst", "text", "-o", "top=abc")
-        self.assertEqual(code, 3)
+        self.assertEqual(code, 2)
 
 
 if __name__ == "__main__":
