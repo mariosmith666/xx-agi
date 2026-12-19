@@ -1,13 +1,16 @@
 # xx-agi
 Specialized multi-agent architecture and implementation for advanced AI systems (XX-AGI). Includes Operator CLI, Researcher, Analyst, and related components.
 
-**Status: Stage 0.3 (plugin security and isolation). Experimental, not production-ready.**
-Plugins run in a separate worker process. Their filesystem and TCP access is
-kernel-restricted **only on Linux with Landlock**. Read
+**Status: Stage 0.3.1 (plugin isolation, audit remediation). Experimental, not production-ready.**
+Plugins run in a separate worker process. Their file, network and process
+access is kernel-restricted **only on Linux x86_64 with Landlock (kernel ≥ 6.7)
+and seccomp**. Read
 [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) before approving any plugin.
 
 | Document | Contents |
 |---|---|
+| [docs/STAGE_0_3_1_REPORT.md](docs/STAGE_0_3_1_REPORT.md) | Stage 0.3.1: audit findings remediated (read allowlist, UDP/UNIX sockets, root, reply parsing); results and limits |
+| [docs/STAGE_0_3_1_ASSESSMENT.md](docs/STAGE_0_3_1_ASSESSMENT.md) | Stage 0.3.1 assessment: each audit finding reproduced, options and choices |
 | [docs/STAGE_0_3_REPORT.md](docs/STAGE_0_3_REPORT.md) | Stage 0.3: plugin trust, capabilities, worker isolation; results, limits, risks |
 | [docs/STAGE_0_3_ASSESSMENT.md](docs/STAGE_0_3_ASSESSMENT.md) | Stage 0.3 pre-implementation assessment: baseline, probes, isolation options |
 | [docs/PLUGINS.md](docs/PLUGINS.md) | Writing, installing, approving and configuring plugins; migration from 0.2.x |
@@ -99,12 +102,19 @@ the capabilities they need. Full guide: [docs/PLUGINS.md](docs/PLUGINS.md).
   by the CLI, and its prints never reach stdout. A crash, hang or garbage
   reply fails that agent (exit 3) and never the CLI or the built-ins. After
   3 consecutive failures, a plugin is quarantined until `xx plugins reset`.
-- **On Linux with Landlock** (kernel ≥ 6.7), the kernel restricts the worker
-  to the paths and TCP ports granted, and denies executing programs. UDP
-  and pathname UNIX sockets are **not** restricted. Without Landlock, a
-  plugin is refused, unless approved with `--best-effort`, in which case it
-  runs **without** filesystem or network restriction. Windows isn't
-  supported for plugins, and macOS is untested.
+- **On Linux x86_64 with Landlock** (kernel ≥ 6.7) **and seccomp**, the
+  kernel restricts the worker:
+  - files: only a minimal runtime allowlist plus the paths granted;
+  - network: only TCP to the ports granted; UDP, UNIX and raw sockets are
+    denied;
+  - processes: no programs can run and no processes can be created;
+    threads work;
+  - privileges: the worker holds no capabilities, even under root.
+
+  Elsewhere a plugin is refused, unless approved with `--best-effort`, in
+  which case it runs with only the protections available there. On
+  non-x86_64 Linux that means no socket filter; without Landlock, no file
+  restriction. Windows isn't supported for plugins, and macOS is untested.
 
 ```toml
 # the plugin's pyproject.toml
@@ -147,11 +157,11 @@ worker protocol.
 ## Tests
 
 ```bash
-python -m unittest discover -s tests          # 299 tests
+python -m unittest discover -s tests          # 331 tests
 scripts/release_check.sh python3.9 python3.13 # compile, 3 consecutive runs, CLI smoke tests
 ```
 
 One test (real `chmod 000`) is skipped when run as root, because root
 ignores file permissions. Run as a normal user to include it. The sandbox
 enforcement tests are skipped, and reported as skipped, on systems without
-Landlock ABI 4 or newer.
+Landlock ABI 4 or newer or without the x86_64 seccomp filter.

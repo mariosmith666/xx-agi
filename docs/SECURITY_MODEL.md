@@ -1,25 +1,34 @@
-# XX-AGI Security Model (Stage 0.3)
+# XX-AGI Security Model (Stage 0.3.1)
 
 This document states what XX-AGI does and does not protect against, and
 which mechanism enforces each protection. It is **not production-ready**.
 The plugin isolation described in §6 is real and kernel-enforced **only on
-Linux with Landlock**. Everywhere else, a plugin either doesn't run or, if
-you explicitly accept it with `--best-effort`, runs without filesystem or
-network restriction.
+Linux x86_64 with Landlock ABI ≥ 4 and seccomp**. Everywhere else, a plugin
+either doesn't run or, if you explicitly accept it with `--best-effort`,
+runs with only the protections that could be set up there (process
+separation and resource limits at least).
+
+Stage 0.3.1 closed four findings of an independent audit: an over-broad
+read allowlist, unrestricted UDP and UNIX sockets, privileged workers that
+kept every capability, and parent memory spent on hostile replies. Details
+and probe evidence are in [STAGE_0_3_1_ASSESSMENT.md](STAGE_0_3_1_ASSESSMENT.md)
+and [STAGE_0_3_1_REPORT.md](STAGE_0_3_1_REPORT.md).
 
 ## 1. What code can do
 
-| Capability | Built-in agents (in-process) | Trusted plugin, Linux + Landlock ≥ ABI 4 (default `required`) | Trusted plugin, `--best-effort` without Landlock |
+| Capability | Built-in agents (in-process) | Trusted plugin, Linux x86_64, Landlock ≥ ABI 4 + seccomp (default `required`) | Trusted plugin, `--best-effort` without Landlock or seccomp |
 |---|---|---|---|
-| Read files | Researcher only, under `--root`, regular files ≤ 2 MB | Python installation, plugin import path, system library dirs, own files; `--root` only with `read_root` | Anything the user can read |
+| Read files | Researcher only, under `--root`, regular files ≤ 2 MB | Derived runtime allowlist (stdlib, `lib-dynload`, shared-library directories, xxagi), plugin import path, own files, optional time zone/locale/urandom; `--root` only with `read_root` (§6.2) | Anything the user can read |
 | Write or modify files | No | Only `ctx.temp_dir` (`temp_storage`) and the approved `ctx.output_dir` (`write_output`) | Anything the user can write |
-| Execute programs | No | No: execute is denied on every path; `RLIMIT_NPROC=0` for non-root | Yes, unless `RLIMIT_NPROC=0` stops it (non-root only) |
+| Create processes, execute programs | No | No: seccomp denies `fork`, `vfork` and non-thread `clone` for every UID; Landlock denies execute on every path. Threads are allowed | `RLIMIT_NPROC=0` (non-root only; also blocks threads) |
 | TCP | No | Connect only to approved ports with `network`; bind always denied | Yes |
-| UDP, pathname UNIX sockets | No | **Not restricted** (Landlock doesn't cover them; see §8) | Yes |
-| Signal other processes, abstract UNIX sockets | No | Denied on Landlock ABI ≥ 6; allowed on ABI 4–5 | Yes |
+| UDP, UNIX sockets (pathname and abstract), raw, packet, netlink, SCTP, MPTCP | No | Denied by seccomp, with or without `network`. Only AF_UNIX *stream* socketpairs can be created | Yes |
+| io_uring, x32 and i386 (`int 0x80`) system calls | n/a | Denied by seccomp | Yes |
+| Signal other processes | No | Denied on Landlock ABI ≥ 6; allowed on ABI 4–5 | Yes |
+| Capabilities (as root) | n/a | All dropped (bounding, ambient, effective, permitted, inheritable) and verified | All dropped on x86_64; kept elsewhere |
 | See environment variables | n/a | Only `PATH`, `LC_ALL`, `HOME`, `TMPDIR` | Same (the environment is replaced in either case) |
 | Affect the CLI process (monkeypatching, stdout, exit status) | n/a (it *is* the CLI) | No: separate process, JSON protocol, re-validated in the parent | No (process separation doesn't depend on Landlock) |
-| CPU time, memory, file size, open files | Bounded by the limits in §5 | Wall and CPU time `--timeout`; address space `--memory-mb`; 64 open files; no core dumps | Same |
+| CPU time, memory, file size, open files | Bounded by the limits in §5 | Wall and CPU time `--timeout`; address space `--memory-mb`; 64 open files; no core dumps. Hard limits can't be raised, even by UID 0 | Same; on x86_64 the capability drop still applies |
 | Persist anything between calls | No | Only in `output_dir`, if granted | Yes |
 
 The built-in agents use only the Python standard library. They don't open
@@ -247,9 +256,11 @@ error document. Exit codes are unchanged.
 | Open files | 64 | `RLIMIT_NOFILE` |
 | Core dumps | 0 | `RLIMIT_CORE` |
 | File size | 0 unless `temp_storage` or `write_output` is granted | `RLIMIT_FSIZE` |
-| New processes | 0 (ignored by the kernel for root) | `RLIMIT_NPROC` |
+| New processes | Denied by seccomp for every UID (threads allowed). `RLIMIT_NPROC=0` only where seccomp is unavailable (ignored for root, and blocks threads) | `sandbox._seccomp_program`, `RLIMIT_NPROC` |
+| Raising any hard limit | Impossible: `CAP_SYS_RESOURCE` is dropped with every other capability, also for UID 0 | `sandbox.drop_capabilities` |
 | Request (task + options) | 48 MiB | `worker.MAX_REQUEST_BYTES` |
 | Response | 64 MiB; larger kills the worker (`agent_protocol`) | `isolation.MAX_RESPONSE_BYTES` |
+| Values in a response | ≤ 2,065,536 structural characters (`,` `[` `{`) outside strings, and ≤ twice that in strings, counted **before** parsing | `isolation.MAX_REPLY_STRUCTURE` |
 | Diagnostics kept (stdout + stderr of the worker) | 64 KiB; the rest is counted and dropped | `isolation.MAX_DIAGNOSTIC_BYTES` |
 | Manifest | 64 KiB; ≤ 64 plugins | `integrity` |
 | Fingerprinted plugin tree | ≤ 10,000 files, ≤ 256 MiB | `integrity` |
@@ -264,8 +275,10 @@ error document. Exit codes are unchanged.
 |---|---|---|---|---|
 | In-process (0.2.x) | No | No | Yes | Rejected: no Python-level check can contain Python code |
 | Subprocess only | Yes | No | Yes | Used as the base layer everywhere |
-| Subprocess + rlimits + Landlock | Yes | Yes (kernel) | Linux ≥ 5.13 (filesystem), ≥ 6.7 (TCP) | **Selected**: stdlib-only via `ctypes`, no privileges, no new dependencies |
-| Separate user, seccomp, namespaces, containers | Yes | Yes | Needs root, setuid helpers, libseccomp or a runtime | Not selected: needs privileges or dependencies. `isolation.exchange` and `sandbox.apply_landlock` are the extension points |
+| Subprocess + rlimits + Landlock | Yes | Files and TCP (kernel) | Linux ≥ 5.13 (filesystem), ≥ 6.7 (TCP) | **Selected** (0.3): stdlib-only via `ctypes`, no privileges, no new dependencies |
+| + seccomp-BPF filter + capability drop | Yes | All socket types, io_uring, process creation; no capabilities | Linux x86_64 (filter hand-assembled for x86_64 system call numbers) | **Added in 0.3.1**: closes UDP and UNIX sockets, which Landlock can't, and works for UID 0 |
+| Network namespace (unprivileged user namespace) | — | UDP yes; pathname UNIX sockets **no**; approved TCP **impossible** | Needs user namespaces (often disabled) | Rejected in 0.3.1 |
+| Separate user, containers | Yes | Yes | Needs root, setuid helpers or a runtime | Not selected: needs privileges or dependencies. `isolation.exchange` and the functions in `sandbox.py` are the extension points |
 
 The comparison and the probes that motivated it are in
 [STAGE_0_3_ASSESSMENT.md](STAGE_0_3_ASSESSMENT.md).
@@ -293,38 +306,93 @@ The comparison and the probes that motivated it are in
   every worker failure the tests exercise: exceptions, `os._exit`, `SIGSEGV`,
   memory exhaustion, CPU loops, sleeps, oversized replies, stderr floods,
   and malformed or forged replies.
-- **Landlock (Linux).** Before the plugin is imported, the worker applies
-  `PR_SET_NO_NEW_PRIVS` and a Landlock ruleset:
-  - read-only: Python prefix, plugin import path, `SYSTEM_READ_PATHS`
-    (`/usr/lib*`, `/lib*`, `/usr/local/lib`, zoneinfo, locale data,
-    `ld.so.cache`, `localtime`), the plugin's root, and `--root` with
-    `read_root`;
+- **Sequence in the worker, before the plugin is imported** (`worker.main`):
+  derive the runtime read allowlist → resource limits → drop all
+  capabilities → `PR_SET_NO_NEW_PRIVS` → Landlock → seccomp. A `required`
+  plugin runs only if Landlock filesystem **and** TCP rules (ABI ≥ 4), the
+  seccomp filter **and** the capability drop all took effect. Otherwise the
+  worker replies `sandbox` without importing the plugin and names what is
+  missing. A step that fails partway is a `sandbox` error in either mode.
+- **Runtime read allowlist (0.3.1).** Derived by the worker from its own
+  process, never from installation prefixes (`sandbox.runtime_read_paths`):
+  - *required*: the interpreter's isolated `sys.path` (`python -I -S`: the
+    standard library and `lib-dynload`), the directory of every shared
+    object mapped into the worker (`/proc/self/maps`: libc, the loader,
+    libpython, loaded extension modules), and the xxagi package directory.
+    Plus, from the parent: the plugin import path and the plugin's root.
+    A required path that is missing, or can't be determined, is a
+    `sandbox` error; nothing required is skipped silently.
+  - *optional*: `/dev/urandom` (`os.urandom` falls back to it on some
+    builds), `/etc/ld.so.cache`, `/etc/localtime`, `/usr/share/zoneinfo`,
+    the C.UTF-8 locale directory. Absent ones are listed by name in the
+    worker's `enforcement.optional_absent`.
+
+  Measured on the tested systems: shared-library directories resolve to
+  `/usr/lib/x86_64-linux-gnu`, plus `lib-dynload` for the Debian 3.11 and
+  3.12 builds. The interpreter binary, `bin/`, `include/`, `share/`,
+  `/usr/bin`, `/usr/share/doc` and `/etc` are unreadable.
+- **Landlock (Linux).**
+  - read-only: the allowlist above, and `--root` with `read_root`;
   - read/write: `ctx.temp_dir`, `ctx.output_dir` (when granted), `/dev/null`;
   - execute: nowhere;
   - TCP connect: approved ports only; TCP bind: nowhere (ABI ≥ 4);
   - signals and abstract UNIX sockets: scoped to the worker (ABI ≥ 6).
-
-  The ruleset can't be removed by the plugin. A `required` plugin runs only
-  if both filesystem and network rules took effect (ABI ≥ 4). Otherwise the
-  worker replies `sandbox` without importing it.
+- **seccomp-BPF (Linux x86_64, 0.3.1).** A filter assembled in
+  `sandbox._seccomp_program`, installed with `SECCOMP_FILTER_FLAG_TSYNC`.
+  Denied calls fail with `EACCES` (`PermissionError`), except `clone3`,
+  which fails with `ENOSYS` so that glibc creates threads with `clone`:
+  - `socket()`: only `AF_INET`/`AF_INET6`, `SOCK_STREAM`, protocol 0 or TCP,
+    and only when `network` is granted (Landlock then picks the ports).
+    Everything else is denied: UDP, UNIX (pathname and abstract), raw,
+    packet, netlink, SCTP, MPTCP.
+  - `socketpair()`: only `AF_UNIX` + `SOCK_STREAM`. A datagram pair could
+    `sendto()` any pathname socket.
+  - `io_uring_setup`/`enter`/`register`: denied, because io_uring can open
+    and use sockets without `socket()`.
+  - `fork`, `vfork`, `clone` without `CLONE_THREAD`: denied.
+  - x32 system calls and any non-x86_64 ABI, including `int 0x80`: denied.
+- **Capabilities (0.3.1).** On Linux x86_64 the worker clears the bounding
+  set (UID 0), the ambient set, and the effective, permitted and
+  inheritable sets, then reads them back with `capget`. Anything left is a
+  `sandbox` error. A UID 0 worker therefore can't raise its hard limits
+  (`CAP_SYS_RESOURCE`), use raw sockets (`CAP_NET_RAW`), or bypass file
+  permissions (`CAP_DAC_OVERRIDE`). It stays UID 0, so it can still read
+  root-owned files *inside* its Landlock allowlist.
 - **Resource limits** (§5): applied with `setrlimit` in the worker before
   import. Tested on Linux only.
 
 ### 6.3 What is *not* enforced
 
-- No isolation of UDP or pathname UNIX sockets. A plugin with no
-  capabilities can still send UDP datagrams, for example DNS queries, and
-  connect to a UNIX socket it can reach by path. Landlock has no rule type
-  for these.
+- **Network, where enforcement is complete:** a plugin with `network`
+  can send any data to the approved TCP ports, and **hostnames can't be
+  resolved** (DNS uses UDP, and `/etc/resolv.conf` and `/etc/hosts` aren't
+  readable). Connect by IP address. Without `network`, no socket can be
+  created at all, except AF_UNIX stream socketpairs (connected to each
+  other, not to anything outside the worker). This is enforced, but it isn't a guarantee
+  against kernel bugs or a channel this filter doesn't cover. Covert
+  channels through shared files in granted directories or timing are out
+  of scope.
+- **The seccomp filter exists only for x86_64.** On other architectures
+  (aarch64 included), `required` plugins are refused. With `--best-effort`
+  they run **without** the transport filter, process filter or capability
+  drop: UDP and UNIX sockets are then open, as in 0.3.
 - Everything on the plugin import path is readable, including other
   installed packages. If your site-packages contains secrets, a plugin can
-  read them.
+  read them. The shared-library directories (for example the whole of
+  `/usr/lib/x86_64-linux-gnu`) are readable too.
 - Side channels, timing and CPU contention aren't addressed.
-- On **macOS** (untested) and on Linux without Landlock, only the process
-  boundary and resource limits apply, and only with `--best-effort`.
+- On **macOS** (untested) and on Linux without Landlock or seccomp, only
+  the protections that could be established apply, and only with
+  `--best-effort`.
   **Windows** isn't supported for plugins: `resource` and process groups
   are POSIX-only.
-- Kernel bugs in Landlock are out of scope.
+- Kernel bugs in Landlock or seccomp are out of scope.
+- The worker remains UID 0 when the CLI runs as root (only its capabilities
+  are dropped). Running as root was evaluated and is not refused: Landlock
+  confines files regardless of UID, seccomp confines sockets and
+  processes regardless of UID, and the capability drop removes what made
+  root different (raising limits, raw sockets, DAC override). Running as a
+  normal user remains the recommendation.
 
 ## 7. Identity and integrity
 
@@ -358,13 +426,16 @@ and XX-AGI itself.
 
 | Risk | Impact | Status |
 |---|---|---|
-| UDP / pathname UNIX sockets unrestricted | Data exfiltration over UDP (for example DNS) by a trusted plugin | Not mitigable with Landlock; documented |
-| Whole import path readable | A plugin can read other installed packages' files | Accepted: needed to run Python |
+| UDP / UNIX sockets (0.3) | Exfiltration over UDP or local UNIX sockets | **Closed in 0.3.1** on Linux x86_64 (seccomp). Still open with `--best-effort` on other architectures |
+| Whole import path readable | A plugin can read other installed packages' files | Accepted: needed to run Python and plugin dependencies |
+| Interpreter prefix readable (0.3) | All of `/usr` readable for a distribution Python | **Closed in 0.3.1**: derived allowlist |
+| Shared-library directories readable | e.g. all of `/usr/lib/x86_64-linux-gnu` | Accepted: extension modules load libraries from there after the sandbox is up |
 | Dependencies not fingerprinted | A changed dependency changes plugin behaviour without invalidating the approval | Accepted; pin dependencies at install |
 | Time-of-check/time-of-use between hashing and the worker's import | Someone who can write the plugin's files during the call could swap code. Requires write access to site-packages, which already defeats the model | Accepted; documented |
-| `RLIMIT_NPROC` ignored for root | Under root without Landlock (`--best-effort`), a plugin can spawn processes. With Landlock, execute is still denied | Run as a normal user |
+| Root workers (0.3) | Kept every capability; could raise hard limits where `CAP_SYS_RESOURCE` exists, and could fork | **Closed in 0.3.1** on Linux x86_64: capabilities dropped and verified, process creation denied by seccomp. The bypass itself couldn't be reproduced in the test container, which lacks `CAP_SYS_RESOURCE`; the drop is verified with `capget` |
+| `RLIMIT_NPROC` under `--best-effort` without seccomp | Ignored for root; blocks threads for others | Documented |
 | Signal scoping requires ABI ≥ 6 | On kernels 6.7–6.11, a plugin can signal other processes of the same user | Documented; check `xx plugins inspect` |
-| Parent memory parsing a hostile reply | Measured: a 64 MiB reply of small integers peaks at 356 MB in the parent and takes 14.5 s to parse; 64 MiB of short strings peaks at 210 MB (0.4 s). Bounded, not small | Accepted for 0.3; a streaming parser would need a dependency or custom code |
+| Parent memory parsing a hostile reply | 0.3: up to 491 MB and 12.5 s (measured from the receive buffer). 0.3.1: every measured hostile 64 MiB reply is rejected before parsing, with a peak of at most 251 MB and 2.1 s (4.1 M strings followed by integers), and 134–201 MB for the others. The floor is about 2 × 64 MiB (received bytes + decoded text) | Reduced; a streaming parser was rejected (much slower for valid replies, or a dependency) |
 | Concurrent CLI invocations | Failure counts in `plugin_state.json` may lose updates. Writes are atomic, so the file stays valid | Documented |
 | Exception messages chosen by the plugin | Clipped and terminal-escaped, but could contain misleading text | Documented |
 | `--best-effort` | No filesystem or network restriction at all | Opt-in per plugin; shown in `inspect` |

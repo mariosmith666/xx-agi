@@ -1,4 +1,4 @@
-# XX-AGI Architecture (Stage 0.3)
+# XX-AGI Architecture (Stage 0.3.1)
 
 ## Layout
 
@@ -16,7 +16,8 @@ src/xxagi/
   capabilities.py    capability names, descriptions and how each is enforced
   isolation.py       parent side of the worker: spawn, I/O loop, limits, reply parsing
   worker.py          child side: rlimits, Landlock, import, describe/run, JSON reply
-  sandbox.py         Landlock (ctypes syscalls) and setrlimit helpers
+  sandbox.py         worker confinement: rlimits, capability drop, runtime read allowlist,
+                     Landlock and the x86_64 seccomp filter (ctypes system calls)
   fs.py              bounded, symlink-aware discovery and safe file reads
   sanitize.py        escaping of untrusted text before printing
   strictjson.py      strict, size-bounded JSON validation and serialization (no default= hook)
@@ -24,7 +25,7 @@ src/xxagi/
     __init__.py      BUILTIN_AGENTS
     researcher.py    keyword search over files under --root
     analyst.py       text and number statistics
-tests/               299 unittest tests (standard library only)
+tests/               331 unittest tests (standard library only)
 scripts/release_check.sh
 ```
 
@@ -96,15 +97,31 @@ directory is a fresh private directory, `start_new_session=True`, and
 
 1. Move the stdout pipe to a private fd and point fd 1 at stderr.
 2. Read one request (≤ 48 MiB) from stdin and parse it strictly.
-3. Apply `setrlimit` (CPU, address space, open files, core, file size,
-   processes).
-4. Apply Landlock (`sandbox.apply_landlock`). If enforcement is `required`
-   and filesystem or network rules aren't in effect, reply `sandbox` and
-   exit **before importing the plugin**.
-5. Import `module`, get `attr`, validate the interface, instantiate.
-6. `describe`: reply name, description and option specs. `run`: call
+3. Derive the runtime read allowlist from this process
+   (`sandbox.runtime_read_paths`: isolated `sys.path`, directories of mapped
+   shared objects, the xxagi package; optional time zone, locale,
+   `/dev/urandom`, loader cache).
+4. Apply `setrlimit` (CPU, address space, open files, core, file size;
+   `RLIMIT_NPROC=0` only where the seccomp filter is unavailable).
+5. Drop every capability and verify with `capget`
+   (`sandbox.drop_capabilities`).
+6. `PR_SET_NO_NEW_PRIVS`, then Landlock (`sandbox.apply_landlock`; a missing
+   required path is an error), then the seccomp filter
+   (`sandbox.apply_seccomp`).
+7. If enforcement is `required` and any of Landlock filesystem rules,
+   Landlock TCP rules, seccomp or the capability drop isn't in effect,
+   reply `sandbox`, naming what is missing, and exit **before importing the
+   plugin**. Any step that fails partway is a `sandbox` error in either mode.
+8. Import `module`, get `attr`, validate the interface, instantiate.
+9. `describe`: reply name, description and option specs. `run`: call
    `run(task, ctx)`, validate the result, reply it.
-7. Write the reply and `os._exit(0)`.
+10. Write the reply and `os._exit(0)`.
+
+The parent's request carries only the plugin import path, the plugin root
+and the granted directories. Since 0.3.1 it no longer sends interpreter
+prefixes or `/usr/lib`. The worker's `enforcement` report includes
+`landlock_abi`, `filesystem`, `network`, `scoped`, `seccomp`,
+`capabilities_dropped`, `read_rules`, `optional_absent` and the `rlimits`.
 
 **Protocol 1.** UTF-8 JSON, one document each way.
 
@@ -123,10 +140,16 @@ reply err:{"protocol": 1, "ok": false, "enforcement": {...},
                      "message": "..."}}
 ```
 
-The parent (`isolation.parse_response`) rejects replies over 64 MiB (and
-kills the worker as soon as the limit is crossed), invalid UTF-8, duplicate
-keys, `NaN`, integers over 1,300 digits, unknown or missing keys, a reply
-for a different op, and unknown error kinds. Worker stderr is kept as
+The parent rejects replies over 64 MiB (and kills the worker as soon as the
+limit is crossed). It decodes the receive buffer directly and frees it,
+without copying it (`isolation._decode_and_parse`, since 0.3.1). Before
+parsing, `isolation.structure_count` counts `,` `[` `{` outside string
+literals in linear time, and rejects more than
+`MAX_REPLY_STRUCTURE` (2 × `strictjson.MAX_NODES` + 65,536), or more than
+twice that many strings, so no Python objects are built for a hostile
+reply. Then strict parsing rejects invalid UTF-8, duplicate keys, `NaN`,
+integers over 1,300 digits, unknown or missing keys, a reply for a
+different op, and unknown error kinds. Worker stderr is kept as
 diagnostics (≤ 64 KiB) and shown only with `--debug`.
 
 **Error mapping.** Worker `import`/`interface` → `agent_init`; `request` →
@@ -137,10 +160,12 @@ reply), `unavailable` (worker couldn't start), `blocked` (execution
 recheck failed). Each becomes `AgentFailure(kind)` → JSON `agent_<kind>`,
 exit 3.
 
-**Extension point.** `isolation.exchange` owns the process boundary and
-`sandbox.apply_landlock` owns in-worker confinement. A stronger backend
-(separate user, seccomp, a container runtime) can replace either without
-changing the protocol, registry or CLI.
+**Extension point.** `isolation.exchange` owns the process boundary, and
+the functions in `sandbox.py` own in-worker confinement. A filter for
+another architecture, a separate user or a container runtime can be added
+there without changing the protocol, registry or CLI. A seccomp filter for
+a new architecture needs that architecture's system call numbers, an
+`AUDIT_ARCH_*` check, and the enforcement tests run on that architecture.
 
 ## Agent contract
 
@@ -279,6 +304,16 @@ configuration error, `3` agent failure or OS error, `130` interrupted,
 | Execution-time recheck, failure counting, quarantine | Trust can change between registration and execution; repeated failures must stop |
 | `Context.temp_dir`, `Context.output_dir`; `Context.root` optional | Capabilities are passed explicitly |
 | `AgentFailure.diagnostics`, new failure kinds | Worker failures need classification and debuggable output that stays out of stdout |
+
+### Stage 0.3.1
+
+| Change | Reason (audit finding) |
+|---|---|
+| Runtime read allowlist derived by the worker; prefixes and `/usr/lib`, `/lib`, `/usr/local/lib` no longer granted | 1: with a distribution Python, all of `/usr` was readable |
+| seccomp-BPF filter (`socket`, `socketpair`, io_uring, x32/i386, fork/vfork/clone) | 2: UDP and UNIX sockets (including a DGRAM socketpair) weren't restricted by Landlock |
+| Drop and verify all capabilities; process creation denied by seccomp; `RLIMIT_NPROC` only as a fallback | 3: UID 0 workers kept every capability, could fork, and could raise hard limits where `CAP_SYS_RESOURCE` exists. `RLIMIT_NPROC=0` also blocked threads for non-root users |
+| Pre-parse value budget; no `bytes()` copy; buffer freed before parsing | 4: up to 491 MB and 12.5 s in the parent for a hostile 64 MiB reply |
+| `required` enforcement also needs seccomp and the capability drop | Fail closed where the new layers can't be set up |
 
 The CLI commands (`agents`, `run`, `pipe`), sequential piping, text and JSON
 modes, stdin support and project layout are unchanged. `plugins` gained
