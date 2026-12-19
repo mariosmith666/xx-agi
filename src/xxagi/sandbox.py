@@ -244,7 +244,8 @@ def runtime_read_paths(import_path: Sequence[str]) -> Tuple[List[str], List[str]
         extension modules imported later can load their libraries;
       * the xxagi package directory.
     A required location that can't be determined is an error, never skipped.
-    Optional paths (OPTIONAL_READ_PATHS) are returned only if they exist.
+    Optional paths (OPTIONAL_READ_PATHS) are returned as they are;
+    apply_landlock reports the absent ones by name.
     """
     import json  # stdlib, never frozen: locates the standard library directory
 
@@ -272,8 +273,7 @@ def runtime_read_paths(import_path: Sequence[str]) -> Tuple[List[str], List[str]
     if not found:
         raise SandboxError("no shared libraries found in /proc/self/maps")
     required.add(os.path.dirname(os.path.realpath(__file__)))
-    optional = [p for p in OPTIONAL_READ_PATHS if os.path.exists(p)]
-    return sorted(required), optional
+    return sorted(required), list(OPTIONAL_READ_PATHS)
 
 
 # ------------------------------------------------------------------ Landlock

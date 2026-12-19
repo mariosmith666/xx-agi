@@ -24,15 +24,16 @@ from xxagi import plugin_config as pc  # noqa: E402
 from xxagi.agent import ConfigError  # noqa: E402
 from xxagi.cli import main  # noqa: E402
 from xxagi.integrity import IntegrityError, inspect_files  # noqa: E402
-from xxagi.sandbox import landlock_abi  # noqa: E402
+from xxagi.sandbox import landlock_abi, seccomp_supported  # noqa: E402
 
 TRUST = registry.TRUST_ENV  # Stage 0.2 variable; since 0.3 it only triggers a warning
 CONFIG = pc.CONFIG_ENV
 BROKEN_FINGERPRINT = "sha256:" + "0" * 64
-# Plugin tests need a worker that may run. Where the kernel lacks Landlock
-# filesystem + TCP rules (ABI >= 4), approvals use enforcement "best_effort";
-# tests that check enforcement itself are skipped there (see test_plugin_security).
-HAS_SANDBOX = landlock_abi() >= 4
+# Plugin tests need a worker that may run. Where "required" enforcement is
+# impossible (Landlock filesystem + TCP rules need ABI >= 4; since 0.3.1 the
+# seccomp filter and capability drop need Linux x86_64), approvals use
+# "best_effort"; tests that check enforcement itself are skipped there.
+HAS_SANDBOX = landlock_abi() >= 4 and seccomp_supported()
 
 
 def _names(trust):
