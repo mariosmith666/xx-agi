@@ -58,13 +58,6 @@ class WorkerReply:
     enforcement: Dict[str, Any] = field(default_factory=dict)
 
 
-def python_read_paths() -> List[str]:
-    """Read-only locations of the running Python installation."""
-    paths = {sys.prefix, sys.exec_prefix, getattr(sys, "base_prefix", sys.prefix),
-             getattr(sys, "base_exec_prefix", sys.exec_prefix)}
-    return sorted(os.path.realpath(p) for p in paths if p)
-
-
 def _kill(proc: subprocess.Popen) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
