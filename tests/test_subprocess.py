@@ -9,6 +9,8 @@ import unittest
 
 from helpers import POSIX, SRC, TRUST, TempDirTest, run_proc
 
+from xxagi.sandbox import landlock_abi
+
 import xxagi
 
 
@@ -80,7 +82,10 @@ class InstalledPluginTest(TempDirTest):
         os.makedirs(os.path.join(self.site, "demo_xx_plugin-0.1.dist-info"))
         with open(os.path.join(self.site, "demo_xx_plugin.py"), "w") as fh:
             fh.write(textwrap.dedent(f"""
-                open({self.marker!r}, "w").close()  # proves the module was imported
+                try:  # proves the module was imported unsandboxed
+                    open({self.marker!r}, "w").close()
+                except OSError:  # Stage 0.3: denied inside the plugin worker (Landlock)
+                    pass
                 from xxagi.agent import Agent, Result
 
                 class Demo(Agent):
@@ -94,6 +99,8 @@ class InstalledPluginTest(TempDirTest):
             fh.write("Metadata-Version: 2.1\nName: demo-xx-plugin\nVersion: 0.1\n")
         with open(os.path.join(info, "entry_points.txt"), "w") as fh:
             fh.write("[xxagi.agents]\ndemo = demo_xx_plugin:Demo\n")
+        with open(os.path.join(self.site, "demo_xx_plugin.xxagi_plugin.json"), "w") as fh:
+            fh.write('{"manifest_version": 1, "plugin_api": 1, "plugins": {"demo": {"capabilities": []}}}')
 
     def test_untrusted_is_listed_but_never_imported(self):
         p = run_proc("plugins", extra_path=[self.site])
@@ -105,12 +112,25 @@ class InstalledPluginTest(TempDirTest):
         self.assertFalse(os.path.exists(self.marker))
 
     def test_trusted_is_loaded_and_runs(self):
-        p = run_proc("run", "demo", "hello", extra_path=[self.site], env={TRUST: "demo"})
+        cfg = os.path.join(self.tmp, "cfg")
+        p = run_proc("plugins", "trust", "demo", extra_path=[self.site], config=cfg)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"pinned sha256:", p.stdout)
+        p = run_proc("run", "demo", "hello", extra_path=[self.site], config=cfg)
         self.assertEqual((p.returncode, p.stdout), (0, b"demo:hello\n"), p.stderr)
-        self.assertTrue(os.path.exists(self.marker))
-        p = run_proc("plugins", extra_path=[self.site], env={TRUST: "demo"})
-        self.assertIn(b"loaded", p.stdout)
+        # Stage 0.3: the module was imported only inside the worker, where the
+        # import-time write outside any approved directory was denied.
+        if landlock_abi() >= 4:
+            self.assertFalse(os.path.exists(self.marker))
+        p = run_proc("plugins", extra_path=[self.site], config=cfg)
+        self.assertIn(b"trusted", p.stdout)
+        self.assertIn(b"verified", p.stdout)
 
+    def test_legacy_trust_variable_grants_nothing(self):
+        p = run_proc("run", "demo", "hello", extra_path=[self.site], env={TRUST: "demo"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIn(b"no longer used and grants no trust", p.stderr)
+        self.assertFalse(os.path.exists(self.marker))
 
 if __name__ == "__main__":
     unittest.main()

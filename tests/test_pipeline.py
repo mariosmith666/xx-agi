@@ -37,12 +37,12 @@ class PipelineTest(PluginTest):
         mod = self.plugin_module(AGENTS)
         self.eps = [self.ep(n, mod, cls) for n, cls in
                     (("echo", "Echo"), ("blank", "Blank"), ("crash", "Crash"), ("broken", "Broken"))]
-        self.env = {TRUST: "echo,blank,crash,broken"}
+        self.trust = "echo,blank,crash,broken"
         self.write("docs/a.txt", "latency 12 ms\nthroughput 300\nlatency 18 ms\n")
         self.root = self.tmp + "/docs"
 
     def cli(self, *argv, **kw):
-        return run_cli(*argv, eps=self.eps, env=self.env, **kw)
+        return run_cli(*argv, eps=self.eps, trust=self.trust, **kw)
 
     def test_normal_execution(self):
         code, out, _ = self.cli("pipe", "researcher,analyst", "latency", "--root", self.root)
@@ -54,7 +54,10 @@ class PipelineTest(PluginTest):
         self.assertEqual(code, 0)
         steps = json.loads(out)
         self.assertEqual([s["agent"] for s in steps], ["echo", "echo", "echo", "analyst"])
-        self.assertEqual([s["data"]["history"] for s in steps[:3]], [0, 1, 2])
+        # Stage 0.3: an isolated plugin gets only its own input, not earlier steps'
+        # results (ctx.history is empty in the worker): data minimization.
+        self.assertEqual([s["data"]["history"] for s in steps[:3]], [0, 0, 0])
+        self.assertEqual([s["output"] for s in steps[:3]], ["one two three 3"] * 3)
         self.assertEqual(steps[3]["data"]["numbers"]["count"], 1)
 
     def test_missing_agent_fails_before_anything_runs(self):

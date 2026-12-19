@@ -286,10 +286,10 @@ class PluginStrictJsonTest(PluginTest):
         super().setUp()
         mod = self.plugin_module(PLUGIN)
         self.eps = [self.ep("probe", mod), self.ep("leaky", mod, "Leaky"), self.ep("after", mod, "After")]
-        self.env = {TRUST: "probe,leaky,after"}
+        self.trust = "probe,leaky,after"
 
     def cli(self, *argv):
-        return run_cli(*argv, eps=self.eps, env=self.env)
+        return run_cli(*argv, eps=self.eps, trust=self.trust)
 
     def test_valid_nested_json_from_plugin(self):
         code, out, err = self.cli("run", "probe", "valid", "--json")
@@ -352,14 +352,25 @@ class PluginStrictJsonTest(PluginTest):
         self.assertNotIn("Traceback", err)
 
     def test_data_mutated_after_validation_is_caught_at_output(self):
+        # 0.2.1/0.2.2: a later plugin mutated an earlier step's validated data in
+        # the shared process, and the output stage had to catch it. Stage 0.3:
+        # every plugin runs in its own worker, so the CLI holds an independent
+        # copy and the mutation can't reach it at all.
         code, out, err = self.cli("pipe", "leaky,after", "x", "--json")
-        self.assertEqual(code, 3)
-        payload = strict_loads(out)  # stdout holds exactly one complete JSON document
-        self.assertEqual(payload["error"]["type"], "serialization")
-        self.assertIn("unsupported type BadStr", payload["error"]["message"])
+        self.assertEqual(code, 0, err)
+        steps = strict_loads(out)  # stdout holds exactly one complete JSON document
+        self.assertEqual(steps[0]["data"], {"v": 1})  # the value that was validated
+        self.assertNotIn("BadStr", out)
         self.assertNotIn("Traceback", err)
         code, out, err = self.cli("pipe", "leaky,after", "x")  # text mode is unaffected
         self.assertEqual((code, out), (0, "done\n"))
+        # The in-process attack is still caught when the same objects are
+        # validated in one process (the built-in path).
+        with self.assertRaises(strictjson.StrictJSONError):
+            data = {"v": 1}
+            validate_result("leaky", Result("x", data=data))
+            data["v"] = object()
+            strictjson.dumps(data)
 
     def test_builtin_json_output_still_strict(self):
         code, out, _ = self.cli("run", "analyst", "9" * 400 + " 1 2", "--json")

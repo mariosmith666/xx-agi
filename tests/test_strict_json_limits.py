@@ -324,10 +324,10 @@ class CliLimitTest(PluginTest):
         super().setUp()
         mod = self.plugin_module(PLUGIN)
         self.eps = [self.ep("big", mod, "Big"), self.ep("crash", mod, "Crash"), self.ep("loud", mod, "Loud")]
-        self.env = {TRUST: "big,crash,loud"}
+        self.trust = "big,crash,loud"
 
     def cli(self, *argv):
-        return run_cli(*argv, eps=self.eps, env=self.env)
+        return run_cli(*argv, eps=self.eps, trust=self.trust)
 
     def test_serialization_failure_writes_no_partial_stdout(self):
         with mock.patch.object(strictjson, "MAX_JSON_BYTES", 5000):
@@ -356,7 +356,7 @@ class CliLimitTest(PluginTest):
         # Compact size fits; the ASCII-escaped document doesn't.
         with mock.patch.object(strictjson, "MAX_JSON_BYTES", 30_000):
             code, out, err = run_cli("run", "analyst", "--json", stdin="é" * 4000 + " 1",
-                                     eps=self.eps, env=self.env)
+                                     eps=self.eps, trust=self.trust)
         self.assertEqual(code, 3)
         payload = strict_loads(out)
         self.assertEqual(payload["error"]["type"], "serialization")

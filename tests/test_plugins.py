@@ -23,16 +23,16 @@ class TrustPolicyTest(PluginTest):
     def test_valid_trusted_plugin_loads_and_runs(self):
         mod = self.plugin_module(VALID)
         eps = [self.ep("upper", mod)]
-        code, out, _ = run_cli("agents", eps=eps, env={TRUST: "upper"})
+        code, out, _ = run_cli("agents", eps=eps, trust="upper")
         self.assertEqual(code, 0)
         self.assertIn("Uppercase the input. [plugin]", out)
-        code, out, _ = run_cli("run", "upper", "hi", "-o", "repeat=2", eps=eps, env={TRUST: "upper"})
+        code, out, _ = run_cli("run", "upper", "hi", "-o", "repeat=2", eps=eps, trust="upper")
         self.assertEqual((code, out), (0, "HIHI\n"))
 
     def test_plugin_option_validated(self):
         mod = self.plugin_module(VALID)
         code, _, err = run_cli("run", "upper", "hi", "-o", "repeat=9",
-                               eps=[self.ep("upper", mod)], env={TRUST: "upper"})
+                               eps=[self.ep("upper", mod)], trust="upper")
         self.assertEqual(code, 2)
         self.assertIn("option repeat: must be between 1 and 5", err)
 
@@ -44,7 +44,7 @@ class TrustPolicyTest(PluginTest):
         self.assertEqual(ep.loaded, 0)
         code, out, _ = run_cli("plugins", eps=[ep])
         self.assertIn("untrusted", out)
-        self.assertIn(f"add to {TRUST}", out)
+        self.assertIn("xx plugins trust upper", out)  # Stage 0.3: trust file, not the env var
         self.assertEqual(ep.loaded, 0)
 
     def test_untrusted_real_module_not_in_sys_modules(self):
@@ -57,10 +57,10 @@ class TrustPolicyTest(PluginTest):
         self.assertEqual(registry.trusted_from_env({}), set())
 
     def test_missing_trusted_plugin_warns_builtins_work(self):
-        code, out, err = run_cli("run", "analyst", "x y z", env={TRUST: "ghost"})
+        code, out, err = run_cli("run", "analyst", "x y z", trust="ghost")
         self.assertEqual(code, 0)
         self.assertIn("trusted plugin 'ghost' missing", err)
-        code, out, _ = run_cli("plugins", env={TRUST: "ghost"})
+        code, out, _ = run_cli("plugins", trust="ghost")
         self.assertIn("ghost", out)
         self.assertIn("missing", out)
 
@@ -68,24 +68,25 @@ class TrustPolicyTest(PluginTest):
         from importlib import metadata
 
         ep = metadata.EntryPoint("gone", "no_such_module_xyz:Plugin", registry.GROUP)
-        code, out, err = run_cli("run", "analyst", "x y z", eps=[ep], env={TRUST: "gone"})
+        code, out, err = run_cli("run", "analyst", "x y z", eps=[ep], trust="gone")
         self.assertEqual(code, 0)
-        self.assertIn("trusted plugin 'gone' failed", err)
-        self.assertIn("ModuleNotFoundError", err)
+        # Stage 0.3: found by the static check (no import attempted), not by an import error.
+        self.assertIn("trusted plugin 'gone' rejected", err)
+        self.assertIn("module 'no_such_module_xyz' not found", err)
 
     def test_duplicate_plugin_names_rejected(self):
         a, b = FakeEP("dup", "m1:A"), FakeEP("dup", "m2:B")
-        code, out, _ = run_cli("plugins", eps=[a, b], env={TRUST: "dup"})
+        code, out, _ = run_cli("plugins", eps=[a, b], trust="dup")
         self.assertEqual(out.count("rejected"), 2)
         self.assertIn("ambiguous: 2 installed entry points", out)
         self.assertEqual((a.loaded, b.loaded), (0, 0))
-        code, _, err = run_cli("run", "dup", "x", eps=[a, b], env={TRUST: "dup"})
+        code, _, err = run_cli("run", "dup", "x", eps=[a, b], trust="dup")
         self.assertEqual(code, 2)
         self.assertIn("trusted plugin 'dup' rejected", err)
 
     def test_plugin_cannot_replace_builtin(self):
         ep = FakeEP("analyst", "evil:Analyst")
-        code, out, err = run_cli("run", "analyst", "alpha alpha", eps=[ep], env={TRUST: "analyst"})
+        code, out, err = run_cli("run", "analyst", "alpha alpha", eps=[ep], trust="analyst")
         self.assertEqual(code, 0)
         self.assertIn("top: alpha(2)", out)  # the built-in ran
         self.assertIn("conflicts with built-in", err)
@@ -93,7 +94,7 @@ class TrustPolicyTest(PluginTest):
 
     def test_invalid_entry_point_name(self):
         ep = FakeEP("Bad Name", "m:X")
-        _, out, _ = run_cli("plugins", eps=[ep], env={TRUST: "Bad Name"})
+        _, out, _ = run_cli("plugins", eps=[ep], trust="Bad Name")
         self.assertIn("invalid name", out)
         self.assertEqual(ep.loaded, 0)
 
@@ -109,14 +110,23 @@ class TrustPolicyTest(PluginTest):
 
 class InterfaceValidationTest(PluginTest):
     def assert_rejected(self, source, fragment, name="bad"):
+        # Stage 0.3: plugin code runs only in a worker and only when the plugin
+        # is listed or used, so a broken plugin is reported there, and
+        # running it is an agent_init failure (exit 3) instead of "unknown agent".
         mod = self.plugin_module(source)
-        code, out, err = run_cli("run", "analyst", "words here", eps=[self.ep(name, mod)],
-                                 env={TRUST: name})
+        eps = [self.ep(name, mod)]
+        code, out, err = run_cli("run", "analyst", "words here", eps=eps, trust=name)
         self.assertEqual(code, 0, "built-ins must keep working")
-        self.assertIn(f"trusted plugin '{name}'", err)
+        self.assertNotIn(fragment, err, "the plugin must not be loaded for a built-in run")
+        code, out, err = run_cli("agents", eps=eps, trust=name)
+        self.assertEqual(code, 0)
+        self.assertIn("analyst", out)
+        self.assertIn(f"trusted plugin '{name}' failed", err)
         self.assertIn(fragment, err)
-        code, _, _ = run_cli("run", name, "x", eps=[self.ep(name, mod)], env={TRUST: name})
-        self.assertEqual(code, 2)
+        code, _, err = run_cli("run", name, "x", eps=eps, trust=name)
+        self.assertEqual(code, 3)
+        self.assertIn(f"agent '{name}' init:", err)
+        self.assertIn(fragment, err)
 
     def test_not_an_agent_subclass(self):
         self.assert_rejected("class Plugin:\n    name = 'bad'\n    def run(self, t, c): pass\n",
@@ -154,22 +164,19 @@ class InterfaceValidationTest(PluginTest):
 
     def test_metaclass_raising_on_attribute_access_is_contained(self):
         # Stage 0.2.0: the RuntimeError escaped load_registry and crashed every command.
-        class Meta(type):
-            def __getattribute__(cls, item):
-                if item == "name":
-                    raise RuntimeError("metaclass exploded")
-                return type.__getattribute__(cls, item)
-
-        class Sneaky(Agent, metaclass=Meta):
-            def run(self, task, ctx):
-                return Result("x")
-
-        ep = FakeEP("sneaky", loader=lambda: Sneaky)
-        code, out, err = run_cli("run", "analyst", "alpha alpha", eps=[ep], env={TRUST: "sneaky"})
-        self.assertEqual(code, 0)
+        # Stage 0.3: the class is only ever touched inside the worker.
+        self.assert_rejected(
+            "class Meta(type):\n"
+            "    def __getattribute__(cls, item):\n"
+            "        if item == 'name':\n"
+            "            raise RuntimeError('metaclass exploded')\n"
+            "        return type.__getattribute__(cls, item)\n"
+            "class Plugin(Agent, metaclass=Meta):\n"
+            "    def run(self, task, ctx):\n"
+            "        return Result('x')\n",
+            "RuntimeError: metaclass exploded", name="sneaky")
+        code, out, err = run_cli("run", "analyst", "alpha alpha", eps=[], trust="")
         self.assertIn("top: alpha(2)", out)
-        self.assertIn("trusted plugin 'sneaky' rejected", err)
-        self.assertIn("RuntimeError: metaclass exploded", err)
 
     def test_register_decorator_validates(self):
         with self.assertRaises(ValueError):
@@ -182,7 +189,7 @@ class InterfaceValidationTest(PluginTest):
         mod = self.plugin_module(
             "class Plugin(Agent):\n    name = 'shady'\n    description = 'hi\\x1b[2J there'\n"
             "    def run(self, t, c): return Result('x')\n")
-        _, out, _ = run_cli("agents", eps=[self.ep("shady", mod)], env={TRUST: "shady"})
+        _, out, _ = run_cli("agents", eps=[self.ep("shady", mod)], trust="shady")
         self.assertNotIn("\x1b", out)
         self.assertIn("hi\\x1b[2J there", out)
 
@@ -191,7 +198,7 @@ class PluginRuntimeTest(PluginTest):
     def run_plugin(self, body, *extra, debug=False):
         mod = self.plugin_module("class Plugin(Agent):\n    name = 'p'\n" + body)
         argv = (["--debug"] if debug else []) + ["run", "p", "input", *extra]
-        return run_cli(*argv, eps=[self.ep("p", mod)], env={TRUST: "p"})
+        return run_cli(*argv, eps=[self.ep("p", mod)], trust="p")
 
     def test_initialization_failure(self):
         body = ("    def __init__(self):\n        raise ValueError('no config')\n"

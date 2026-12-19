@@ -8,10 +8,10 @@ import traceback
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
-from . import strictjson
+from . import plugin_admin, plugin_config, strictjson
 from .agent import AgentError, AgentFailure, ConfigError, Context, Result, validate_result
 from .options import parse_pairs, resolve
-from .registry import TRUST_ENV, Registry, load_registry
+from .registry import Registry, load_registry
 from .sanitize import safe_text
 from .strictjson import describe_exception, type_name
 
@@ -32,7 +32,29 @@ def _parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("agents", help="list available agents and their options")
-    sub.add_parser("plugins", help=f"list discovered plugins and trust status ({TRUST_ENV})")
+    plug = sub.add_parser("plugins", help="list plugins and manage trust (see docs/PLUGINS.md)")
+    psub = plug.add_subparsers(dest="pcmd")
+    psub.add_parser("list", help="list discovered plugins and their status (default)")
+    for cmd, text in (("inspect", "show identity, fingerprint and capabilities; runs no plugin code"),
+                      ("disable", "never load this plugin"),
+                      ("revoke", "remove this plugin's trust record")):
+        psub.add_parser(cmd, help=text).add_argument("name")
+    tr = psub.add_parser("trust", help="approve a plugin, pinning its current files")
+    tr.add_argument("name")
+    tr.add_argument("--grant", action="append", default=[], metavar="CAP",
+                    help="grant a capability the plugin declares (repeat for each)")
+    tr.add_argument("--timeout", type=int, default=plugin_config.DEFAULT_TIMEOUT,
+                    help=f"seconds per call, {plugin_config.MIN_TIMEOUT}-{plugin_config.MAX_TIMEOUT}")
+    tr.add_argument("--memory-mb", type=int, default=plugin_config.DEFAULT_MEMORY_MB,
+                    help=f"address-space limit, {plugin_config.MIN_MEMORY_MB}-{plugin_config.MAX_MEMORY_MB}")
+    tr.add_argument("--output-dir", help="directory for the write_output capability")
+    tr.add_argument("--port", type=int, action="append", default=[],
+                    help="TCP port for the network capability (repeat for each)")
+    tr.add_argument("--best-effort", action="store_true",
+                    help="allow running where kernel isolation (Landlock) is unavailable")
+    rs = psub.add_parser("reset", help="clear failure counts and quarantine")
+    rs.add_argument("name", nargs="?")
+    rs.add_argument("--all", action="store_true", help="reset every plugin")
 
     def common(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("task", nargs="*", help="task text; '-' or omitted reads stdin")
@@ -105,12 +127,51 @@ def _list_agents(reg: Registry) -> None:
 
 def _list_plugins(reg: Registry) -> None:
     if not reg.plugins:
-        print(f"no plugins installed in entry-point group xxagi.agents ({TRUST_ENV} empty)"
-              if not os.environ.get(TRUST_ENV) else "no matching plugins installed")
+        print("no plugins installed in entry-point group xxagi.agents")
         return
     for p in reg.plugins:
         print(f"{p.name:<16} {p.status:<10} {safe_text(p.target)} [{safe_text(p.distribution)}] "
               f"{safe_text(p.detail)}")
+
+
+def _show_diagnostics(reg: Registry, debug: bool) -> None:
+    """Plugin worker stderr: kept apart from program output, shown only on request."""
+    if not debug:
+        return
+    for name, text in reg.diagnostics:
+        print(f"xx: --- diagnostics from plugin worker {name!r} ---", file=sys.stderr)
+        for line in strictjson.clip(text, 8 * strictjson.MAX_MESSAGE_CHARS).splitlines():
+            print(f"xx:   {safe_text(line)}", file=sys.stderr)
+
+
+def _late_notices(reg: Registry, debug: bool) -> None:
+    """Notices raised while running (e.g. a plugin was quarantined)."""
+    seen = set()
+    for msg in reg.notices:
+        if "quarantined" in msg or "state not saved" in msg or "audit log" in msg:
+            if msg not in seen:
+                seen.add(msg)
+                _warn(msg)
+    _show_diagnostics(reg, debug)
+
+
+def _plugin_command(args: argparse.Namespace, reg: Registry) -> int:
+    if args.pcmd == "inspect":
+        lines = plugin_admin.inspect(reg, args.name)
+    elif args.pcmd == "trust":
+        lines = plugin_admin.trust(reg, args.name, args.grant, args.timeout, args.memory_mb,
+                                   args.output_dir, args.port, args.best_effort)
+    elif args.pcmd == "disable":
+        lines = plugin_admin.disable(reg, args.name)
+    elif args.pcmd == "revoke":
+        lines = plugin_admin.revoke(reg, args.name)
+    else:  # reset
+        if bool(args.name) == bool(args.all):
+            raise ConfigError("give a plugin name or --all")
+        lines = plugin_admin.reset(reg, None if args.all else args.name)
+    for line in lines:
+        print(line)
+    return EXIT_OK
 
 
 def _run_pipeline(args: argparse.Namespace, reg: Registry, ctx: Context) -> None:
@@ -119,9 +180,8 @@ def _run_pipeline(args: argparse.Namespace, reg: Registry, ctx: Context) -> None
         raise ConfigError("agent list is empty or contains an empty name")
     if len(names) > MAX_PIPELINE:
         raise ConfigError(f"pipelines are limited to {MAX_PIPELINE} agents")
-    for n in names:  # resolve every name before running anything
-        if n not in reg.agents:
-            reg.instantiate(n)  # raises AgentError with the list of known agents
+    for n in names:  # resolve (and, for plugins, register) every name before running anything
+        reg.ensure(n)
     raw = parse_pairs(args.opt)
     parsed = resolve(raw, [(n, reg.agents[n]) for n in names])
     agents = [reg.instantiate(n) for n in names]
@@ -134,6 +194,8 @@ def _run_pipeline(args: argparse.Namespace, reg: Registry, ctx: Context) -> None
         except AgentError as exc:
             msg = describe_exception(exc).partition(": ")[2] or type_name(exc)
             raise AgentError(f"{name}: {msg}") from exc
+        except AgentFailure:  # already classified (isolated plugins)
+            raise
         except (Exception, SystemExit) as exc:  # SystemExit: a plugin must not end the process
             raise AgentFailure(name, "exception", describe_exception(exc), exc) from exc
         result = validate_result(name, result)
@@ -166,12 +228,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parser().parse_args(argv)
     as_json = getattr(args, "json", False)
     ctx: Optional[Context] = None
+    reg: Optional[Registry] = None
     try:
         reg = load_registry()
+        if args.cmd == "plugins" and args.pcmd not in (None, "list"):
+            return _plugin_command(args, reg)
+        if args.cmd == "agents":
+            reg.ensure_all()  # failures become warnings via problems()
         for msg in reg.problems():
             _warn(msg)
         if args.cmd == "agents":
             _list_agents(reg)
+            _show_diagnostics(reg, args.debug)
             return EXIT_OK
         if args.cmd == "plugins":
             _list_plugins(reg)
@@ -188,6 +256,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"xx: {safe_text(str(stop))}", file=sys.stderr)
             return EXIT_NO_RESULT
         _emit(ctx.history, as_json)
+        _late_notices(reg, args.debug)
         return EXIT_OK
     except AgentError as exc:
         msg = safe_text(str(exc))
@@ -204,6 +273,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             traceback.print_exception(type(exc.cause), exc.cause, exc.cause.__traceback__)
         elif exc.cause is not None:
             print("xx: rerun with --debug for a traceback", file=sys.stderr)
+        elif exc.diagnostics and not args.debug:
+            print("xx: rerun with --debug to see the plugin worker's diagnostics", file=sys.stderr)
+        if reg is not None:
+            _late_notices(reg, args.debug)
         return EXIT_ERROR
     except strictjson.StrictJSONError as exc:
         # Data that passed validation became invalid before output (e.g. an

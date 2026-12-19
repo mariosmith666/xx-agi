@@ -36,12 +36,16 @@ class ConfigError(AgentError):
 class AgentFailure(Exception):
     """An agent crashed, failed to initialize, or broke the result contract."""
 
-    def __init__(self, agent: str, kind: str, message: str, cause: Optional[BaseException] = None):
+    def __init__(self, agent: str, kind: str, message: str, cause: Optional[BaseException] = None,
+                 diagnostics: str = ""):
         super().__init__(f"agent {agent!r} {kind}: {message}")
         self.agent = agent
-        self.kind = kind  # "init" | "exception" | "contract"
+        # "init" | "exception" | "contract"; isolated plugins add "timeout",
+        # "crash", "protocol", "sandbox", "unavailable" and "blocked".
+        self.kind = kind
         self.message = message
         self.cause = cause
+        self.diagnostics = diagnostics  # plugin worker stderr, shown only with --debug
 
 
 @dataclass
@@ -58,11 +62,18 @@ class Context:
 
     `options` holds the raw `-o KEY=VALUE` strings overlaid with the current
     agent's declared options, already parsed and validated.
+
+    Isolated plugins (Stage 0.3) receive a reduced copy in their worker:
+    `root` only with the `read_root` capability (else None), an empty
+    `history`, only their own declared `options`, and `temp_dir` /
+    `output_dir` only with `temp_storage` / `write_output`.
     """
 
-    root: str = "."
+    root: Optional[str] = "."
     history: List[Tuple[str, Result]] = field(default_factory=list)
     options: Dict[str, Any] = field(default_factory=dict)
+    temp_dir: Optional[str] = None
+    output_dir: Optional[str] = None
 
 
 class Agent:
