@@ -457,3 +457,22 @@ no-capability plugin (`required`, full sandbox):
 ```
 
 This is the same as the 0.3 figure (about 0.4 s against 0.1 s).
+
+## 10. Two 0.3 defects found during the remediation
+
+A plugin with no capabilities calls `os.urandom(4)` and starts one thread.
+It ran against the 0.3 source (`a5f491d`) and the 0.3.1 source, from
+`/tmp`, with `required` enforcement:
+
+```
+xx 0.3.0 /root/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 as root: urandom FAIL NotImplementedError: /dev/urandom (or equivalent) not found; thread ok
+xx 0.3.1 /root/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9 as root: urandom ok 4; thread ok
+xx 0.3.0 /usr/bin/python3.11 as nobody: urandom ok 4; thread FAIL RuntimeError: can't start new thread
+xx 0.3.1 /usr/bin/python3.11 as nobody: urandom ok 4; thread ok
+```
+
+- **`os.urandom`:** the uv-built interpreters read `/dev/urandom`, which
+  0.3 didn't allow. 0.3.1 lists it as an optional runtime path.
+- **Threads:** for a non-root user, `RLIMIT_NPROC=0` also forbids threads.
+  0.3.1 sets that limit only where seccomp is unavailable. Where seccomp is
+  available, it blocks process creation instead and leaves threads alone.
