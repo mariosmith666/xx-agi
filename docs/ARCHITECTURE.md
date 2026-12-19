@@ -24,7 +24,7 @@ src/xxagi/
     __init__.py      BUILTIN_AGENTS
     researcher.py    keyword search over files under --root
     analyst.py       text and number statistics
-tests/               298 unittest tests (standard library only)
+tests/               299 unittest tests (standard library only)
 scripts/release_check.sh
 ```
 

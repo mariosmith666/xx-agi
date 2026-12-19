@@ -51,6 +51,8 @@ class Plugin(Agent):
         if cmd == "spawn":
             import subprocess
             return Result(subprocess.run(["/bin/echo", "x"], capture_output=True).stdout.decode())
+        if cmd == "exec":
+            os.execv("/bin/echo", ["echo", "x"])  # no fork: only the execute rule applies
         if cmd == "signal_parent":
             os.kill(os.getppid(), 0)
             return Result("parent reachable")
@@ -542,7 +544,21 @@ class CapabilityEnforcementTest(SecurityTest):
         self.approve()
         code, out, err = self.run_probe("spawn")
         self.assertEqual(code, 3)
+        # Two independent layers deny this: for non-root users RLIMIT_NPROC=0
+        # makes fork() fail (EAGAIN, BlockingIOError); for root, which ignores
+        # NPROC, Landlock denies executing the program (EACCES, PermissionError).
+        self.assertRegex(err, r"exception: (PermissionError|BlockingIOError)")
+        self.assertNotIn("x\n", out)
+
+    def test_program_execution_denied_by_landlock(self):
+        # exec without fork: RLIMIT_NPROC can't help, so this checks the
+        # Landlock execute rule on its own, for root and non-root alike.
+        self.make()
+        self.approve()
+        code, out, err = self.run_probe("exec")
+        self.assertEqual(code, 3)
         self.assertIn("PermissionError", err)
+        self.assertIn("Permission denied", err)
 
     @unittest.skipUnless(landlock_abi() >= 6, "signal scoping needs Landlock ABI >= 6")
     def test_cannot_signal_the_cli_process(self):

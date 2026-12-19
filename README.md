@@ -147,7 +147,7 @@ worker protocol.
 ## Tests
 
 ```bash
-python -m unittest discover -s tests          # 298 tests
+python -m unittest discover -s tests          # 299 tests
 scripts/release_check.sh python3.9 python3.13 # compile, 3 consecutive runs, CLI smoke tests
 ```
 
