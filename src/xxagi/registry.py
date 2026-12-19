@@ -169,7 +169,8 @@ class Registry:
     builtin: set = field(default_factory=set)
     plugins: List[PluginStatus] = field(default_factory=list)
     entries: Dict[str, PluginEntry] = field(default_factory=dict)
-    notices: List[str] = field(default_factory=list)
+    notices: List[str] = field(default_factory=list)  # found while loading
+    events: List[str] = field(default_factory=list)   # raised while running (e.g. quarantine)
     diagnostics: List[Tuple[str, str]] = field(default_factory=list)
     config_dir: str = ""
     import_path: List[str] = field(default_factory=list)
@@ -362,18 +363,18 @@ class Registry:
             st.updated_at = pc.now_utc()
             if st.consecutive_failures >= pc.FAILURE_THRESHOLD and not st.quarantined:
                 st.quarantined = True
-                self.notices.append(f"plugin {name!r} quarantined after {st.consecutive_failures} "
+                self.events.append(f"plugin {name!r} quarantined after {st.consecutive_failures} "
                                     f"consecutive failures; run `xx plugins reset {name}` to allow it again")
                 err = pc.audit(self.config_dir, "quarantine", name,
                                {"fingerprint": fp, "failures": st.consecutive_failures,
                                 "last_failure": st.last_failure})
                 if err:
-                    self.notices.append(err)
+                    self.events.append(err)
         state.plugins[name] = st
         try:
             pc.save_state(state)
         except (OSError, pc.ConfigFileError) as exc:
-            self.notices.append(f"plugin state not saved ({type(exc).__name__}); failures of "
+            self.events.append(f"plugin state not saved ({type(exc).__name__}); failures of "
                                 f"{name!r} are not being counted")
 
 

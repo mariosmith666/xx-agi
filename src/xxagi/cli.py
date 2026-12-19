@@ -146,12 +146,8 @@ def _show_diagnostics(reg: Registry, debug: bool) -> None:
 
 def _late_notices(reg: Registry, debug: bool) -> None:
     """Notices raised while running (e.g. a plugin was quarantined)."""
-    seen = set()
-    for msg in reg.notices:
-        if "quarantined" in msg or "state not saved" in msg or "audit log" in msg:
-            if msg not in seen:
-                seen.add(msg)
-                _warn(msg)
+    for msg in dict.fromkeys(reg.events):
+        _warn(msg)
     _show_diagnostics(reg, debug)
 
 
@@ -239,7 +235,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _warn(msg)
         if args.cmd == "agents":
             _list_agents(reg)
-            _show_diagnostics(reg, args.debug)
+            _late_notices(reg, args.debug)
             return EXIT_OK
         if args.cmd == "plugins":
             _list_plugins(reg)
