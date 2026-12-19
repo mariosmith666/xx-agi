@@ -1,16 +1,21 @@
 # xx-agi
 Specialized multi-agent architecture and implementation for advanced AI systems (XX-AGI). Includes Operator CLI, Researcher, Analyst, and related components.
 
-**Status: Stage 0.2.2.1 (hardening release). Experimental, not production-ready, not sandboxed.**
-Read [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) before enabling any plugin.
+**Status: Stage 0.3 (plugin security and isolation). Experimental, not production-ready.**
+Plugins run in a separate worker process. Their filesystem and TCP access is
+kernel-restricted **only on Linux with Landlock**. Read
+[docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) before approving any plugin.
 
 | Document | Contents |
 |---|---|
+| [docs/STAGE_0_3_REPORT.md](docs/STAGE_0_3_REPORT.md) | Stage 0.3: plugin trust, capabilities, worker isolation; results, limits, risks |
+| [docs/STAGE_0_3_ASSESSMENT.md](docs/STAGE_0_3_ASSESSMENT.md) | Stage 0.3 pre-implementation assessment: baseline, probes, isolation options |
+| [docs/PLUGINS.md](docs/PLUGINS.md) | Writing, installing, approving and configuring plugins; migration from 0.2.x |
 | [docs/STAGE_0_2_2_1_REPORT.md](docs/STAGE_0_2_2_1_REPORT.md) | Stage 0.2.2.1: bounded serializer options, exact integer sizes |
 | [docs/STAGE_0_2_2_REPORT.md](docs/STAGE_0_2_2_REPORT.md) | Stage 0.2.2: strict JSON resource bounds (16 MiB limit) |
 | [docs/STAGE_0_2_1_REPORT.md](docs/STAGE_0_2_1_REPORT.md) | Stage 0.2.1: strict JSON contract fix |
 | [docs/STAGE_0_2_REPORT.md](docs/STAGE_0_2_REPORT.md) | Stage 0.2: audit findings, fixes, behavior changes, unresolved issues, next milestone |
-| [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) | Permissions, plugin trust policy, filesystem rules, resource limits |
+| [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) | What is enforced and how: trust model, isolation, integrity, limits, residual risks |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Modules, execution flow, agent contract, JSON shapes, exit codes |
 | [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md) | Exact test counts and runs per Python version |
 
@@ -34,6 +39,8 @@ PYTHONPATH=src python -m xxagi agents
 ```bash
 xx agents                                         # agents and their options
 xx plugins                                        # discovered plugins and trust status
+xx plugins inspect NAME                           # identity, fingerprint, capabilities (runs no plugin code)
+xx plugins trust NAME --grant read_root           # approve, pinning the plugin's current files
 xx run researcher latency timeout --root ./logs   # lines containing ALL terms
 cat report.txt | xx run analyst                   # counts, top terms, number stats
 xx pipe researcher,analyst latency --root ./logs  # chain: each output feeds the next
@@ -76,18 +83,38 @@ with spaces, and non-ASCII digits are rejected.
 ## Plugins
 
 Plugins are packages exposing an `Agent` subclass in the `xxagi.agents`
-entry-point group. **A plugin runs with your full user permissions. There is
-no sandbox.** Plugins are discovered without being imported, and none is
-loaded unless you list it explicitly:
+entry-point group, with a static `xxagi_plugin.json` manifest that declares
+the capabilities they need. Full guide: [docs/PLUGINS.md](docs/PLUGINS.md).
 
-```bash
-export XXAGI_TRUSTED_PLUGINS=summarizer,translator
-```
+- **Nothing runs until you approve it.** Discovery, `xx plugins` and
+  `xx plugins inspect` never import plugin code. `xx plugins trust NAME`
+  pins the plugin's entry point, distribution and a SHA-256 fingerprint of
+  its files. Any later change makes it `rejected` until approved again.
+  `XXAGI_TRUSTED_PLUGINS` (0.2.x) no longer grants anything.
+- **Capabilities are explicit:** `read_root`, `temp_storage`,
+  `write_output`, `network` (TCP ports). You must grant exactly what the
+  manifest declares. The default is none.
+- **Each call runs in a worker process** with a minimal environment, time,
+  memory and file limits, and a JSON protocol. Its output is re-validated
+  by the CLI, and its prints never reach stdout. A crash, hang or garbage
+  reply fails that agent (exit 3) and never the CLI or the built-ins. After
+  3 consecutive failures, a plugin is quarantined until `xx plugins reset`.
+- **On Linux with Landlock** (kernel ≥ 6.7), the kernel restricts the worker
+  to the paths and TCP ports granted, and denies executing programs. UDP
+  and pathname UNIX sockets are **not** restricted. Without Landlock, a
+  plugin is refused, unless approved with `--best-effort`, in which case it
+  runs **without** filesystem or network restriction. Windows isn't
+  supported for plugins, and macOS is untested.
 
 ```toml
 # the plugin's pyproject.toml
 [project.entry-points."xxagi.agents"]
 summarizer = "mypkg.summarizer:Summarizer"
+```
+
+```json
+// mypkg/xxagi_plugin.json
+{"manifest_version": 1, "plugin_api": 1, "plugins": {"summarizer": {"capabilities": []}}}
 ```
 
 ```python
@@ -105,18 +132,26 @@ class Summarizer(Agent):
         return Result(output=task[: self.option(ctx, "chars")])
 ```
 
-Plugins can't replace built-in agents. Duplicate names are refused, and a
-failing plugin never takes the built-ins down. `Result.data` must be strict
-JSON built from plain `dict`, `list`, `tuple`, `str`, `int`, `float`, `bool`
-and `None`. Anything else is rejected as a contract failure, never converted. See
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full result contract.
+```bash
+pip install ./mypkg
+xx plugins inspect summarizer
+xx plugins trust summarizer
+xx run summarizer "some long text" -o chars=20
+```
+
+`Result.data` must be strict JSON built from plain `dict`, `list`, `tuple`,
+`str`, `int`, `float`, `bool` and `None`. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the result contract and the
+worker protocol.
 
 ## Tests
 
 ```bash
-python -m unittest discover -s tests          # 238 tests
+python -m unittest discover -s tests          # 298 tests
 scripts/release_check.sh python3.9 python3.13 # compile, 3 consecutive runs, CLI smoke tests
 ```
 
 One test (real `chmod 000`) is skipped when run as root, because root
-ignores file permissions. Run as a normal user to include it.
+ignores file permissions. Run as a normal user to include it. The sandbox
+enforcement tests are skipped, and reported as skipped, on systems without
+Landlock ABI 4 or newer.

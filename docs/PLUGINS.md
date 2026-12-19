@@ -1,0 +1,309 @@
+# Writing, Installing and Approving Plugins (Stage 0.3)
+
+This guide is for plugin authors and for people who install plugins. The
+threat model, and what is and isn't enforced, are in
+[SECURITY_MODEL.md](SECURITY_MODEL.md). The worker protocol is described in
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+Short version: a plugin is a Python package. It declares the capabilities it
+needs in a static manifest. Nothing runs until you approve it with
+`xx plugins trust`, which pins its files by hash and grants capabilities
+explicitly. Each call runs in a separate worker process. On Linux with
+Landlock (kernel 6.7 or newer for the network rules), the kernel enforces
+the filesystem and TCP restrictions. Without Landlock, the plugin is refused
+unless you explicitly accept running it unconfined (`--best-effort`).
+
+## 1. Writing a plugin
+
+### 1.1 The agent class
+
+```python
+# mypkg/summarizer.py
+from xxagi.agent import Agent, AgentError, Context, Result
+from xxagi.options import IntOption
+
+class Summarizer(Agent):
+    name = "summarizer"                  # must equal the entry-point name
+    description = "First N characters."
+    options = {"chars": IntOption(200, 1, 10_000, "characters to keep")}
+
+    def run(self, task: str, ctx: Context) -> Result:
+        if not task.strip():
+            raise AgentError("summarizer needs input")   # exit 2
+        return Result(output=task[: self.option(ctx, "chars")])
+```
+
+Rules checked inside the worker before the plugin is registered:
+
+- The entry point must name an `Agent` subclass with a `name` matching
+  `^[a-z][a-z0-9_-]{0,31}$` that equals the entry-point name, a `str`
+  `description`, and an implemented `run()`.
+- `options` values must be exactly `IntOption` or `ChoiceOption`. Custom
+  `Option` subclasses can't be described across the process boundary and
+  are rejected.
+- The `Result` must satisfy the strict JSON contract ([ARCHITECTURE.md](ARCHITECTURE.md)).
+  It's checked twice: in the worker, and again in the parent process on
+  the decoded reply. The parent's check is the one that counts.
+
+### 1.2 What the plugin sees (`Context`)
+
+| Field | Value in a plugin worker |
+|---|---|
+| `ctx.options` | Validated values of **this plugin's own declared options** only |
+| `ctx.root` | Resolved `--root` (default: current directory) **only with `read_root`**; otherwise `None` |
+| `ctx.temp_dir` | A fresh private directory **only with `temp_storage`**; deleted after the call |
+| `ctx.output_dir` | The approved output directory **only with `write_output`**; otherwise `None` |
+| `ctx.history` | Always empty: earlier pipeline steps aren't sent to the plugin |
+
+The worker's environment contains only `PATH`, `LC_ALL`, `HOME` and
+`TMPDIR`. Its working directory is a private, empty, unwritable directory.
+Anything the plugin prints to stdout or stderr is captured as diagnostics,
+up to 64 KiB, and shown only with `xx --debug`. It never reaches the
+command's output.
+
+### 1.3 The manifest
+
+Next to the code, ship a static JSON manifest. XX-AGI reads it without
+importing anything.
+
+- **Package plugin** (`mypkg/summarizer.py` inside package `mypkg`): put
+  `xxagi_plugin.json` in the top-level package directory, `mypkg/xxagi_plugin.json`.
+- **Single-module plugin** (`summarizer.py` at top level): put
+  `summarizer.xxagi_plugin.json` next to it.
+
+```json
+{
+  "manifest_version": 1,
+  "plugin_api": 1,
+  "plugins": {
+    "summarizer": {"capabilities": []}
+  }
+}
+```
+
+- `plugins` maps each entry-point name served by this package to its
+  declared capabilities. At most 64 entries are allowed.
+- Unknown keys, duplicate keys, an unknown capability, an unsupported
+  `plugin_api` or `manifest_version`, or a missing entry for the plugin's
+  name all make the plugin `rejected`.
+- The manifest is part of the plugin's fingerprint, so editing it
+  invalidates an existing approval.
+- The manifest must be installed with the code. With setuptools, list it
+  as package data:
+
+  ```toml
+  [tool.setuptools.package-data]
+  mypkg = ["xxagi_plugin.json"]
+  ```
+
+### 1.4 Capabilities
+
+Declare the minimum. Every capability is denied unless it is declared **and**
+granted.
+
+| Capability | What it allows | Enforced by (with Landlock) |
+|---|---|---|
+| `read_root` | Read files under the resolved `--root`, passed as `ctx.root` | Landlock read rule on that directory |
+| `temp_storage` | Read and write a private temporary directory, `ctx.temp_dir`, deleted after each call | Landlock read/write rule on that directory |
+| `write_output` | Create and write files under one directory chosen by the approver, `ctx.output_dir` | Landlock read/write rule on that directory |
+| `network` | Outgoing **TCP** connections to approved ports only | Landlock TCP connect rules (ABI 4 or newer). **UDP is not covered** |
+
+With no capabilities, a plugin can compute on its input and return a
+result. It can still read the Python installation, the import path and
+standard system library directories, which it needs to run at all.
+
+There is no capability for running programs or binding/listening on ports.
+Execution of files is denied everywhere, including `/usr/bin`, and TCP bind
+is always denied.
+
+### 1.5 Entry point
+
+```toml
+# pyproject.toml
+[project.entry-points."xxagi.agents"]
+summarizer = "mypkg.summarizer:Summarizer"
+```
+
+The value must be exactly `module.path:Attr`. Extras (`[extra]`) and other
+forms are rejected. The module must be importable from a regular directory
+on the import path. The current directory, your home directory, `/` and
+their ancestors are removed from the plugin import path. Zip imports aren't
+supported, because the module has to be a file that can be fingerprinted.
+
+## 2. Installing and approving
+
+```bash
+pip install ./mypkg                       # installs; XX-AGI runs nothing yet
+xx plugins                                # summarizer  untrusted  ...
+xx plugins inspect summarizer             # identity, fingerprint, declared capabilities
+xx plugins trust summarizer               # approve with no capabilities
+xx run summarizer "some text"
+```
+
+`xx plugins inspect` reads files only and never imports the plugin. Real output:
+
+```
+plugin:        upper
+status:        trusted: verified; loads on first use
+entry point:   upper_plugin:Upper
+distribution:  upper-plugin==0.1
+location:      .../site/upper_plugin.py
+manifest:      .../site/upper_plugin.xxagi_plugin.json (plugin_api 1)
+fingerprint:   sha256:6db74302...a7048 (2 file(s))
+declared capabilities:
+  read_root     read files and directories under --root (passed as ctx.root)
+                enforcement: Landlock read rule on the resolved root (kernel-enforced)
+trust record:  trusted since 2026-12-19T01:03:49Z; grants read_root; timeout 30s; memory 512 MB; enforcement required
+isolation:     worker process + resource limits; Landlock ABI 7 (kernel-enforced filesystem and TCP rules)
+note:          inspection reads files only; no plugin code was run
+```
+
+### 2.1 `xx plugins trust`
+
+```bash
+xx plugins trust NAME [--grant CAP]... [--timeout SECONDS] [--memory-mb MB]
+                      [--output-dir DIR] [--port PORT]... [--best-effort]
+```
+
+- **Grants must equal the declaration exactly.** A capability the manifest
+  declares but you don't `--grant` is refused, and so is one you grant but
+  the manifest doesn't declare. Nothing is broadened silently. If the
+  plugin later declares more, its fingerprint changes and it must be
+  approved again.
+- `--output-dir` is required with `write_output`. `--port` (1–65535, at
+  most 32) is required with `network`.
+- `--timeout`: wall-clock and CPU limit per call, 1–600 s (default 30).
+  `--memory-mb`: address-space limit, 128–8192 (default 512).
+- `--best-effort`: allow the plugin to run where Landlock is unavailable.
+  The plugin then runs in a separate process with resource limits but
+  **without any filesystem or network restriction**. The default is
+  `required`.
+- Approval pins the entry point (`module:attr`), the distribution
+  (`name==version`) and the SHA-256 fingerprint of the plugin's files.
+
+### 2.2 Other commands
+
+| Command | Effect |
+|---|---|
+| `xx plugins` / `xx plugins list` | Every discovered plugin and its status |
+| `xx plugins inspect NAME` | Static information; runs no plugin code |
+| `xx plugins disable NAME` | Records `disabled`: the plugin is never loaded |
+| `xx plugins revoke NAME` | Deletes the trust record: back to `untrusted` |
+| `xx plugins reset NAME` / `--all` | Clears failure counts and quarantine |
+
+Statuses:
+
+| Status | Meaning |
+|---|---|
+| `untrusted` | Installed, no approval. Never imported |
+| `trusted` | Approval matches the installed files. Loaded on first use |
+| `rejected` | Something doesn't match or isn't valid: integrity, manifest, entry point or distribution changed, fingerprint differs, capability mismatch, name clash with a built-in or another plugin. Never imported |
+| `disabled` | You disabled it |
+| `quarantined` | 3 consecutive failures. Blocked until `xx plugins reset` |
+| `failed` | Approved and verified, but registration failed in the worker this invocation |
+| `missing` | An approval exists but no installed entry point has that name |
+
+### 2.3 Updating a plugin
+
+Upgrading the package changes its fingerprint (and usually its version), so
+it becomes `rejected` with `fingerprint differs from the approved one`.
+Inspect it again, then re-run `xx plugins trust NAME ...`. The old approval
+is replaced.
+
+## 3. Configuration
+
+### 3.1 Location
+
+The configuration directory is the first of these that is set:
+
+1. `$XXAGI_CONFIG_DIR`
+2. `$XDG_CONFIG_HOME/xxagi`
+3. `~/.config/xxagi`
+
+| File | Contents |
+|---|---|
+| `plugins.json` | Trust records: the only source of plugin trust |
+| `plugin_state.json` | Consecutive failure counts and quarantine flags |
+| `audit.log` | One JSON object per line for each trust, disable, revoke, reset or quarantine. Rotated to `audit.log.1` at 1 MiB |
+
+Files are written atomically, with mode `0600`, in a directory with mode
+`0700`. On read, each file must be a regular file (not a symlink) owned by
+you, not writable by group or others, and at most 1 MiB. The directory must
+also be owned by you and not group- or other-writable.
+
+### 3.2 Failure behaviour of the configuration
+
+- **Trust file missing:** no plugin is trusted. This is normal.
+- **Trust file invalid** (bad JSON, duplicate keys, unknown fields, wrong
+  owner or permissions, too large): it's ignored as a whole. No plugin is
+  trusted, and every command prints a warning. Built-in agents work normally.
+- **State file invalid:** every plugin is blocked, because failure history
+  can't be trusted, until `xx plugins reset --all`.
+- **Audit log unwritable:** the trust change is still saved, and a warning
+  says it wasn't audited.
+
+`plugins.json` is meant to be written by `xx plugins`. Its format, which is
+validated strictly:
+
+```json
+{
+  "format": "xxagi-trust",
+  "version": 1,
+  "plugins": {
+    "upper": {
+      "decision": "trusted",
+      "approved_at": "2026-12-19T01:03:49Z",
+      "entry_point": "upper_plugin:Upper",
+      "distribution": "upper-plugin==0.1",
+      "fingerprint": "sha256:6db743025caed3814fa275bedc900d0c6d7b8be4fb3a2256ecd8d8c4920a7048",
+      "grants": ["read_root"],
+      "limits": {"memory_mb": 512, "timeout_seconds": 30},
+      "network_ports": [],
+      "output_dir": null,
+      "enforcement": "required"
+    }
+  }
+}
+```
+
+## 4. Failure behaviour
+
+| What happens in the plugin | Result | JSON `error.type` | Counted toward quarantine |
+|---|---|---|---|
+| Import fails, interface invalid, constructor raises | exit 3 | `agent_init` | yes |
+| `run()` raises `AgentError` or `ConfigError` | exit 2 | `usage` | no |
+| `run()` raises anything else | exit 3 | `agent_exception` | yes |
+| Result breaks the contract, in the worker or in the parent's re-check | exit 3 | `agent_contract` | yes |
+| Exceeds `--timeout` (wall or CPU) | worker killed, exit 3 | `agent_timeout` | yes |
+| Worker dies (signal, `os._exit`, memory/file-size limit) | exit 3 | `agent_crash` | yes |
+| Malformed, oversized (>64 MiB) or missing reply | exit 3 | `agent_protocol` | yes |
+| Sandbox required but unavailable on this machine | exit 3 | `agent_sandbox` | no (not the plugin's fault) |
+| Worker couldn't be started | exit 3 | `agent_unavailable` | no |
+| Trust, files or state changed since the command started | exit 3 | `agent_blocked` | no |
+
+- A success resets the count. After **3 consecutive** counted failures,
+  the plugin is quarantined, and the quarantine is audited. A changed
+  fingerprint starts with a clean count.
+- Built-in agents are never affected. A plugin that failed to register
+  produces a warning in `xx agents`, and `xx run analyst` isn't affected
+  at all.
+- Error messages are clipped, and terminal-escaped before printing. The
+  worker's diagnostics (tracebacks, prints) are shown only with `--debug`.
+- Nothing is retried automatically.
+
+## 5. Migrating from Stage 0.2.x
+
+| 0.2.x | 0.3 |
+|---|---|
+| `XXAGI_TRUSTED_PLUGINS=name` imports `name` | The variable grants **nothing**, and setting it prints a warning. Use `xx plugins trust name` |
+| No manifest needed | `xxagi_plugin.json` or `<module>.xxagi_plugin.json` required |
+| Plugin ran in the CLI process | Plugin runs in a worker process. Its prints go to diagnostics |
+| `ctx.history` held earlier steps | Always empty for plugins |
+| `ctx.root` always set | Only with `read_root`. Otherwise `None` |
+| `ctx.options` held every `-o` string in the pipeline | Only the plugin's own declared options |
+| Custom `Option` subclasses allowed | Only `IntOption` and `ChoiceOption` |
+| A trusted plugin that failed to import was an unknown agent (exit 2) | `agent_init` failure (exit 3) |
+| `load_registry(trusted=...)` | Argument accepted and ignored |
+
+Built-in agents, the `agents`/`run`/`pipe` commands, the `-o` rules, text and
+JSON output shapes and exit codes for built-ins are unchanged.

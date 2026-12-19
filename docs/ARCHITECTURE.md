@@ -1,4 +1,4 @@
-# XX-AGI Architecture (Stage 0.2.2.1)
+# XX-AGI Architecture (Stage 0.3)
 
 ## Layout
 
@@ -9,7 +9,14 @@ src/xxagi/
   cli.py             argument parsing, input reading, pipeline loop, output, exit codes
   agent.py           contract: Agent, Result, Context, errors, validate_result()
   options.py         declared options (IntOption, ChoiceOption) and -o validation
-  registry.py        built-ins + trusted plugins; entry-point compatibility (3.9–3.13)
+  registry.py        built-ins + plugin trust checks, registration, execution, quarantine
+  plugin_config.py   config dir; trust file, state file, audit log (strict, owner-checked)
+  plugin_admin.py    `xx plugins inspect|trust|disable|revoke|reset`
+  integrity.py       entry-point parsing, locate without import, manifest, fingerprint
+  capabilities.py    capability names, descriptions and how each is enforced
+  isolation.py       parent side of the worker: spawn, I/O loop, limits, reply parsing
+  worker.py          child side: rlimits, Landlock, import, describe/run, JSON reply
+  sandbox.py         Landlock (ctypes syscalls) and setrlimit helpers
   fs.py              bounded, symlink-aware discovery and safe file reads
   sanitize.py        escaping of untrusted text before printing
   strictjson.py      strict, size-bounded JSON validation and serialization (no default= hook)
@@ -17,7 +24,7 @@ src/xxagi/
     __init__.py      BUILTIN_AGENTS
     researcher.py    keyword search over files under --root
     analyst.py       text and number statistics
-tests/               238 unittest tests (standard library only)
+tests/               298 unittest tests (standard library only)
 scripts/release_check.sh
 ```
 
@@ -28,16 +35,19 @@ No runtime dependencies. Python 3.9+.
 ```
 xx run|pipe ...
   └─ cli.main
-       ├─ registry.load_registry()      built-ins; plugin metadata (no import);
-       │                                import only names in XXAGI_TRUSTED_PLUGINS
-       ├─ resolve every agent name      unknown name → exit 2, nothing runs
+       ├─ registry.load_registry()      built-ins; plugin metadata and static checks
+       │                                (trust file, manifest, fingerprint); no import
+       ├─ resolve every agent name      unknown, untrusted or rejected → exit 2
+       ├─ registry.ensure(name)         plugins only: `describe` in a sandboxed worker
+       │                                failure → exit 3 (agent_init, ...)
        ├─ options.parse_pairs/resolve   every -o key must be declared by an agent
        │                                in the chain; values validated → exit 2
        ├─ registry.instantiate          constructor errors → exit 3 (agent_init)
        ├─ read input                    args, or stdin (bytes, UTF-8 with replacement), ≤ 10 MB
        └─ for each agent, sequentially:
             ctx.options = raw -o strings + this agent's validated options
-            result = agent.run(task, ctx)
+            result = agent.run(task, ctx)     built-in: in-process
+                                             plugin: registry.execute → worker (below)
               AgentError            → exit 2
               other exception       → exit 3 (agent_exception)
             validate_result()       → exit 3 (agent_contract) on violation
@@ -47,7 +57,90 @@ xx run|pipe ...
             task = result.output
 ```
 
-There's no parallelism, retrying, scheduling or persistent state.
+There's no parallelism, retrying or scheduling. The only persistent state
+is the plugin configuration directory ([PLUGINS.md](PLUGINS.md) §3).
+
+## Plugin execution (since 0.3)
+
+```
+load_registry()                               parent, no plugin code
+  for each entry point in group xxagi.agents:
+    name valid, unique, not a built-in?       else rejected
+    trust record "trusted"?                   else untrusted / disabled
+    integrity.inspect_files                   locate via PathFinder (no import),
+                                              manifest, fingerprint
+    verify against record                     entry point, distribution,
+                                              fingerprint, grants == declared,
+                                              not quarantined → trusted
+ensure(name)        (first use)               worker op "describe"
+    → Agent class rebuilt in the parent from the reply (name, description,
+      IntOption/ChoiceOption specs); its run() delegates to execute()
+execute(name, task, ctx)
+    _recheck                                  re-read trust + state, re-hash;
+                                              any change → agent_blocked
+    prepare context                           root (read_root), temp dir
+                                              (temp_storage), output_dir
+                                              (write_output), own options only
+    isolation.exchange(request)               worker op "run"
+    validate_result() in the parent
+    _record                                   failure count / quarantine / reset
+```
+
+**Worker command.** Fixed argv, never built from plugin data:
+`sys.executable -I -S -B -X utf8 -X pycache_prefix=<private> -c <bootstrap> <import paths...>`.
+The environment is replaced (`PATH`, `LC_ALL`, `HOME`, `TMPDIR`), the working
+directory is a fresh private directory, `start_new_session=True`, and
+`close_fds=True`.
+
+**Worker sequence** (`worker.main`):
+
+1. Move the stdout pipe to a private fd and point fd 1 at stderr.
+2. Read one request (≤ 48 MiB) from stdin and parse it strictly.
+3. Apply `setrlimit` (CPU, address space, open files, core, file size,
+   processes).
+4. Apply Landlock (`sandbox.apply_landlock`). If enforcement is `required`
+   and filesystem or network rules aren't in effect, reply `sandbox` and
+   exit **before importing the plugin**.
+5. Import `module`, get `attr`, validate the interface, instantiate.
+6. `describe`: reply name, description and option specs. `run`: call
+   `run(task, ctx)`, validate the result, reply it.
+7. Write the reply and `os._exit(0)`.
+
+**Protocol 1.** UTF-8 JSON, one document each way.
+
+```
+request:  {"protocol": 1, "op": "describe"|"run",
+           "plugin": {"name", "module", "attr"},
+           "limits": {"timeout_seconds", "memory_mb"},
+           "sandbox": {"read": [...], "write": [...], "network_ports": [...]|null, "required": bool},
+           "context": {"root", "temp_dir", "output_dir", "options": {...}},
+           "task": "..."}
+reply ok: {"protocol": 1, "ok": true, "enforcement": {...},
+           "describe": {"name", "description", "options": {...}}      # op describe
+           | "result": {"output", "data", "ok", "warnings"}}          # op run
+reply err:{"protocol": 1, "ok": false, "enforcement": {...},
+           "error": {"kind": request|sandbox|import|interface|init|agent_error|exception|contract,
+                     "message": "..."}}
+```
+
+The parent (`isolation.parse_response`) rejects replies over 64 MiB (and
+kills the worker as soon as the limit is crossed), invalid UTF-8, duplicate
+keys, `NaN`, integers over 1,300 digits, unknown or missing keys, a reply
+for a different op, and unknown error kinds. Worker stderr is kept as
+diagnostics (≤ 64 KiB) and shown only with `--debug`.
+
+**Error mapping.** Worker `import`/`interface` → `agent_init`; `request` →
+`agent_protocol`; `agent_error` → `AgentError` (exit 2); `init`,
+`exception`, `contract`, `sandbox` keep their names. Parent-side:
+`timeout`, `crash` (non-zero exit, signal named), `protocol` (no or bad
+reply), `unavailable` (worker couldn't start), `blocked` (execution
+recheck failed). Each becomes `AgentFailure(kind)` → JSON `agent_<kind>`,
+exit 3.
+
+**Extension point.** `isolation.exchange` owns the process boundary and
+`sandbox.apply_landlock` owns in-worker confinement. A stronger backend
+(separate user, seccomp, a container runtime) can replace either without
+changing the protocol, registry or CLI.
 
 ## Agent contract
 
@@ -141,8 +234,10 @@ float range is `null`, with a warning.
   success shape. The last step has `"ok": false`, or empty `output`.
 - `--json`, error: `{"ok": false, "error": {"type", "agent", "message"}, "steps": [...]}`,
   where `type` is `usage`, `config`, `agent_init`, `agent_exception`,
-  `agent_contract`, `serialization` or `os_error`, and `steps` holds the steps
-  completed before the error.
+  `agent_contract`, `agent_timeout`, `agent_crash`, `agent_protocol`,
+  `agent_sandbox`, `agent_unavailable`, `agent_blocked` (the last six since
+  0.3, plugins only), `serialization` or `os_error`, and `steps` holds the
+  steps completed before the error.
 - JSON is always fully serialized, and strictly re-validated, before anything
   is written. If an agent mutates already-validated data so that it's no
   longer strict JSON, the result is a `serialization` error (exit 3) and
@@ -172,6 +267,19 @@ configuration error, `3` agent failure or OS error, `130` interrupted,
 | `sanitize.py` | File contents and names could inject terminal escape sequences |
 | `BUILTIN_AGENTS` tuple; `register()` only validates | Removes global mutable registration state, so plugins can't register over built-ins |
 
+### Stage 0.3
+
+| Change | Reason |
+|---|---|
+| Plugins run in a worker process (`isolation.py`, `worker.py`) | In 0.2.2.1 a trusted plugin could rewrite the CLI's validator, corrupt `--json` output, exit the CLI with status 0, hang it, or read its history ([STAGE_0_3_ASSESSMENT.md](STAGE_0_3_ASSESSMENT.md)) |
+| Landlock + rlimits in the worker (`sandbox.py`) | Process separation alone doesn't restrict files or network |
+| Trust file with pinned identity (`plugin_config.py`, `integrity.py`) | The environment variable trusted a *name*, so any package providing that name was loaded |
+| Static manifest with declared capabilities | Permissions must be declared before any code runs, and approved explicitly |
+| `xx plugins inspect/trust/disable/revoke/reset` | Trust decisions need a reviewable, auditable workflow |
+| Execution-time recheck, failure counting, quarantine | Trust can change between registration and execution; repeated failures must stop |
+| `Context.temp_dir`, `Context.output_dir`; `Context.root` optional | Capabilities are passed explicitly |
+| `AgentFailure.diagnostics`, new failure kinds | Worker failures need classification and debuggable output that stays out of stdout |
+
 The CLI commands (`agents`, `run`, `pipe`), sequential piping, text and JSON
-modes, stdin support and project layout are unchanged. The one new command
-is `plugins`.
+modes, stdin support and project layout are unchanged. `plugins` gained
+subcommands in 0.3; `xx plugins` alone still lists plugins.

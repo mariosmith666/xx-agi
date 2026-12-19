@@ -1,73 +1,93 @@
-# XX-AGI Security Model (Stage 0.2.2.1)
+# XX-AGI Security Model (Stage 0.3)
 
-This document states what XX-AGI does and does not protect against. It
-is not a claim that the project is secure against malicious code. It is
-**not sandboxed** and **not production-ready**.
+This document states what XX-AGI does and does not protect against, and
+which mechanism enforces each protection. It is **not production-ready**.
+The plugin isolation described in §6 is real and kernel-enforced **only on
+Linux with Landlock**. Everywhere else, a plugin either doesn't run or, if
+you explicitly accept it with `--best-effort`, runs without filesystem or
+network restriction.
 
-## 1. What the process can do
+## 1. What code can do
 
-| Capability | Built-in agents | Trusted plugins |
-|---|---|---|
-| Read files | Researcher only, under `--root`, regular files ≤ 2 MB | Anything the user can read |
-| Write or modify files | No | Anything the user can write |
-| Run shell commands or subprocesses | No | Yes |
-| Network access | No | Yes |
-| Background execution | No | Yes (threads, processes) |
-| Modify XX-AGI itself | No | Yes (monkeypatching at import) |
-| Privilege escalation | No (runs as the invoking user) | No more than any code the user runs |
+| Capability | Built-in agents (in-process) | Trusted plugin, Linux + Landlock ≥ ABI 4 (default `required`) | Trusted plugin, `--best-effort` without Landlock |
+|---|---|---|---|
+| Read files | Researcher only, under `--root`, regular files ≤ 2 MB | Python installation, plugin import path, system library dirs, own files; `--root` only with `read_root` | Anything the user can read |
+| Write or modify files | No | Only `ctx.temp_dir` (`temp_storage`) and the approved `ctx.output_dir` (`write_output`) | Anything the user can write |
+| Execute programs | No | No: execute is denied on every path; `RLIMIT_NPROC=0` for non-root | Yes, unless `RLIMIT_NPROC=0` stops it (non-root only) |
+| TCP | No | Connect only to approved ports with `network`; bind always denied | Yes |
+| UDP, pathname UNIX sockets | No | **Not restricted** (Landlock doesn't cover them; see §8) | Yes |
+| Signal other processes, abstract UNIX sockets | No | Denied on Landlock ABI ≥ 6; allowed on ABI 4–5 | Yes |
+| See environment variables | n/a | Only `PATH`, `LC_ALL`, `HOME`, `TMPDIR` | Same (the environment is replaced in either case) |
+| Affect the CLI process (monkeypatching, stdout, exit status) | n/a (it *is* the CLI) | No: separate process, JSON protocol, re-validated in the parent | No (process separation doesn't depend on Landlock) |
+| CPU time, memory, file size, open files | Bounded by the limits in §5 | Wall and CPU time `--timeout`; address space `--memory-mb`; 64 open files; no core dumps | Same |
+| Persist anything between calls | No | Only in `output_dir`, if granted | Yes |
 
 The built-in agents use only the Python standard library. They don't open
-sockets, spawn processes or write files. Nothing runs in the background and
-nothing persists between invocations.
+sockets, spawn processes or write files. They run in the CLI process,
+unchanged from 0.2.2.1.
 
-## 2. Plugin trust policy
+## 2. Plugin trust model
 
-**A Python plugin executes with the full permissions of the process that
-loads it.** Loading through `importlib.metadata` entry points gives no
-isolation of any kind. XX-AGI doesn't try to sandbox plugins in-process,
-because no in-process Python sandbox is reliable.
+Implemented in `registry.py`, `plugin_config.py`, `integrity.py` and
+`plugin_admin.py`. The user-facing workflow is in [PLUGINS.md](PLUGINS.md).
 
-Policy, as implemented in `src/xxagi/registry.py`:
+### 2.1 Trust levels
 
-1. **Discovery does not execute code.** Plugins (entry points in the
-   `xxagi.agents` group) are listed from installed-package metadata without
-   being imported.
-2. **Default deny.** A plugin is imported only if its entry-point name is in
-   the `XXAGI_TRUSTED_PLUGINS` environment variable (comma-separated). All
-   other plugins are listed by `xx plugins` as `untrusted` and never imported.
-3. **Built-ins can't be replaced.** A plugin whose name matches a built-in
-   agent is rejected and never imported, even if trusted.
-4. **Ambiguous names are refused.** If more than one installed entry point
-   uses the same name, none of them is loaded.
-5. **Validated interface.** After import, the object must be an `Agent`
-   subclass with a valid `name` that equals its entry-point name, a string
-   `description`, an implemented `run()`, and an `options` dict of `Option`
-   objects. Anything else is rejected.
-6. **Failures are contained to the plugin.** Import errors (including
-   `SystemExit`), validation errors, constructor errors, exceptions in
-   `run()`, and results that break the contract are reported with the agent
-   name. Built-in agents keep working. A trusted plugin that fails to load
-   produces a warning on every invocation.
-7. **Output is treated as untrusted.** Plugin descriptions, warnings and
-   error text are escaped before printing (see §4).
+| Level | Who | How it runs |
+|---|---|---|
+| built-in | `researcher`, `analyst` | In-process. Can't be replaced or shadowed by a plugin |
+| trusted | A plugin with a valid approval whose pinned identity matches the installed files | Separate worker process with only its granted capabilities |
+| untrusted | Any discovered plugin without an approval (the default) | Never imported |
+| disabled | Explicitly disabled (`xx plugins disable`) | Never imported |
 
-What "trusted" means: you've decided to run that package's code as
-yourself. Only trust plugins you'd be willing to run as a standalone
-script.
+Rejected, quarantined, failed and missing are statuses of a plugin that
+*would* be trusted but can't run now. See [PLUGINS.md](PLUGINS.md) §2.2.
 
-What the policy does **not** protect against:
+### 2.2 Rules
 
-- A trusted plugin doing anything harmful. It's ordinary code with your
-  permissions.
-- Name substitution: trust is keyed by entry-point name. If the trusted
-  package is uninstalled and another package that provides the same name is
-  installed, the new package is loaded. Pinning to a distribution name or
-  hash is future work. Python 3.9 doesn't expose `EntryPoint.dist`.
-- Code that runs at *install* time (`pip install` of a malicious package).
+1. **Discovery is not trust.** Entry points in `xxagi.agents` are read from
+   package metadata. Discovery, `xx plugins` and `xx plugins inspect` never
+   import plugin code.
+2. **Trust comes only from the trust file** (`plugins.json` in the config
+   directory), written by `xx plugins trust`. `XXAGI_TRUSTED_PLUGINS`, the
+   0.2.x mechanism, grants nothing in 0.3 and prints a warning. An
+   environment variable can be set by anything that launches the CLI, and
+   it can't pin what was approved.
+3. **An approval pins identity**: entry point (`module:attr`), distribution
+   (`name==version`) and a SHA-256 fingerprint of the plugin's files (§7).
+   Any mismatch makes the plugin `rejected`, and it isn't imported.
+4. **Unambiguous names.** Names must match `^[a-z][a-z0-9_-]{0,31}$`. A name
+   used by a built-in, or by more than one installed entry point, is
+   rejected for every claimant.
+5. **Capabilities are explicit.** The manifest declares them. The approver
+   must grant exactly that set: an undeclared grant or an ungranted
+   declaration is refused at approval time, and both are re-checked at
+   every load. Permission decisions live in the trust file, never in plugin
+   metadata. A manifest is a request, not a proof of anything.
+6. **Two checks, at registration and at execution.** Registration
+   (the first use in an invocation) checks the trust record, quarantine
+   state, manifest and fingerprint, then runs `describe` in a sandboxed
+   worker. Immediately before each `run`, the trust file, state and files
+   are read and hashed again. If anything changed since registration, the
+   call fails as `agent_blocked`.
+7. **Fail closed.** An unreadable, malformed, group-writable or foreign-owned
+   trust file means no plugin is trusted. An invalid state file blocks every
+   plugin. A missing sandbox, when enforcement is `required`, blocks the
+   plugin before its code is imported. An unknown capability, manifest
+   version or plugin API version is rejected.
+8. **Auditable.** Trust, disable, revoke, reset and automatic quarantine are
+   appended to `audit.log` (JSON Lines, rotated at 1 MiB) with the pinned
+   identity and grants. Individual successful runs are not logged.
 
-**Future security requirement (not in Stage 0.2):** run untrusted plugins in
-a separate OS process with reduced privileges (separate user, seccomp,
-container or similar) and a narrow, serialized request/response protocol.
+What "trusted" still means: you decided to run this code. With `required`
+enforcement on a Landlock kernel, it runs with the narrow permissions in §1.
+With `--best-effort` on a system without Landlock, it runs with all of your
+user's file and network access, in a separate process.
+
+### 2.3 Install-time code
+
+Nothing here protects against code that runs during `pip install` (for
+example, build backends and `setup.py`). Install only packages you'd run.
 
 ## 3. Filesystem behavior (Researcher)
 
@@ -211,10 +231,141 @@ error document. Exit codes are unchanged.
   UTF-8 size), plus a copy when the chunks are joined.
 - `Result.output` (text) is still limited by characters (10,000,000), not
   bytes, so text-mode output isn't bounded by the JSON limit.
-- **This is resource protection, not isolation.** A trusted plugin runs
-  in-process with full user permissions. It can allocate any amount of
-  memory, or change its data from another thread after validation, before
-  the CLI ever sees it. The validator detects a container changing size
-  during the walk, and `dumps` re-validates and catches type errors raised
-  during serialization, but neither is a guarantee against deliberate
-  concurrent mutation by trusted code.
+- **This is resource protection, not isolation.** For built-in agents,
+  which run in-process, the validator detects a container changing size
+  during the walk, and `dumps` re-validates. Plugins no longer share the
+  CLI's memory (§6). Their results arrive as bytes and are decoded and
+  validated by the parent, so a plugin can't change them after validation.
+
+### Plugin worker limits (since 0.3)
+
+| Limit | Value | Where |
+|---|---|---|
+| Wall-clock time per worker call | trust record `timeout_seconds`, 1–600 s (default 30) | `isolation.exchange` |
+| CPU time per worker | same value, `RLIMIT_CPU` | `sandbox.apply_rlimits` |
+| Address space | trust record `memory_mb`, 128–8192 (default 512), `RLIMIT_AS` | `sandbox.apply_rlimits` |
+| Open files | 64 | `RLIMIT_NOFILE` |
+| Core dumps | 0 | `RLIMIT_CORE` |
+| File size | 0 unless `temp_storage` or `write_output` is granted | `RLIMIT_FSIZE` |
+| New processes | 0 (ignored by the kernel for root) | `RLIMIT_NPROC` |
+| Request (task + options) | 48 MiB | `worker.MAX_REQUEST_BYTES` |
+| Response | 64 MiB; larger kills the worker (`agent_protocol`) | `isolation.MAX_RESPONSE_BYTES` |
+| Diagnostics kept (stdout + stderr of the worker) | 64 KiB; the rest is counted and dropped | `isolation.MAX_DIAGNOSTIC_BYTES` |
+| Manifest | 64 KiB; ≤ 64 plugins | `integrity` |
+| Fingerprinted plugin tree | ≤ 10,000 files, ≤ 256 MiB | `integrity` |
+| Trust and state files | 1 MiB each | `plugin_config.MAX_CONFIG_BYTES` |
+| Consecutive failures before quarantine | 3 | `plugin_config.FAILURE_THRESHOLD` |
+
+## 6. Plugin isolation
+
+### 6.1 Options considered
+
+| Option | Isolates memory/crashes | Restricts files/network | Portable | Decision |
+|---|---|---|---|---|
+| In-process (0.2.x) | No | No | Yes | Rejected: no Python-level check can contain Python code |
+| Subprocess only | Yes | No | Yes | Used as the base layer everywhere |
+| Subprocess + rlimits + Landlock | Yes | Yes (kernel) | Linux ≥ 5.13 (filesystem), ≥ 6.7 (TCP) | **Selected**: stdlib-only via `ctypes`, no privileges, no new dependencies |
+| Separate user, seccomp, namespaces, containers | Yes | Yes | Needs root, setuid helpers, libseccomp or a runtime | Not selected: needs privileges or dependencies. `isolation.exchange` and `sandbox.apply_landlock` are the extension points |
+
+The comparison and the probes that motivated it are in
+[STAGE_0_3_ASSESSMENT.md](STAGE_0_3_ASSESSMENT.md).
+
+### 6.2 What is enforced, and by what
+
+- **Process boundary (all platforms with `fork`/`exec`).** The worker is
+  `python -I -S -B` in a new session, with a replaced environment, an empty
+  private working directory and closed file descriptors. The protocol is
+  one JSON request on stdin and one JSON reply on the worker's original
+  stdout. Before importing the plugin, the worker moves that pipe to a
+  private descriptor and points fd 1 at stderr, so the plugin's own
+  `print`s land in the diagnostics. Nothing in the CLI's memory is reachable.
+  pickle and shell commands are never used, and the command line is fixed
+  (interpreter, flags, bootstrap, import paths), never built from plugin
+  data.
+- **Reply validation (parent).** Size cap, UTF-8, strict JSON (duplicate
+  keys, `NaN` and oversized integers rejected), exact protocol shape, a reply
+  type matching the request, and finally `validate_result()`. A worker
+  that exits non-zero, exits without replying, or replies with garbage
+  fails with a bounded, escaped message.
+- **Containment.** On timeout, an oversized reply or any parent-side
+  error, the worker's whole process group is killed (`SIGKILL`). Its
+  working and temporary directories are deleted. The CLI process survives
+  every worker failure the tests exercise: exceptions, `os._exit`, `SIGSEGV`,
+  memory exhaustion, CPU loops, sleeps, oversized replies, stderr floods,
+  and malformed or forged replies.
+- **Landlock (Linux).** Before the plugin is imported, the worker applies
+  `PR_SET_NO_NEW_PRIVS` and a Landlock ruleset:
+  - read-only: Python prefix, plugin import path, `SYSTEM_READ_PATHS`
+    (`/usr/lib*`, `/lib*`, `/usr/local/lib`, zoneinfo, locale data,
+    `ld.so.cache`, `localtime`), the plugin's root, and `--root` with
+    `read_root`;
+  - read/write: `ctx.temp_dir`, `ctx.output_dir` (when granted), `/dev/null`;
+  - execute: nowhere;
+  - TCP connect: approved ports only; TCP bind: nowhere (ABI ≥ 4);
+  - signals and abstract UNIX sockets: scoped to the worker (ABI ≥ 6).
+
+  The ruleset can't be removed by the plugin. A `required` plugin runs only
+  if both filesystem and network rules took effect (ABI ≥ 4). Otherwise the
+  worker replies `sandbox` without importing it.
+- **Resource limits** (§5): applied with `setrlimit` in the worker before
+  import. Tested on Linux only.
+
+### 6.3 What is *not* enforced
+
+- No isolation of UDP or pathname UNIX sockets. A plugin with no
+  capabilities can still send UDP datagrams, for example DNS queries, and
+  connect to a UNIX socket it can reach by path. Landlock has no rule type
+  for these.
+- Everything on the plugin import path is readable, including other
+  installed packages. If your site-packages contains secrets, a plugin can
+  read them.
+- Side channels, timing and CPU contention aren't addressed.
+- On **macOS** (untested) and on Linux without Landlock, only the process
+  boundary and resource limits apply, and only with `--best-effort`.
+  **Windows** isn't supported for plugins: `resource` and process groups
+  are POSIX-only.
+- Kernel bugs in Landlock are out of scope.
+
+## 7. Identity and integrity
+
+**What is hashed.** `integrity.fingerprint` walks the plugin root (the
+top-level package directory, or the single module file), plus the manifest
+when it sits outside that root. For every entry, excluding `__pycache__`, it
+records `(type, path relative to the root, sha256 of the contents)`. For a
+symlink it records the link target instead. It sorts the records, and
+hashes them with the domain prefix `xxagi-fingerprint-v1`. A file added,
+removed, renamed or changed, including stale `.pyc` files next to sources,
+changes the fingerprint.
+
+**Trust anchor.** The fingerprint the user approved, stored in
+`plugins.json`, which must be owned by the user and not group- or
+other-writable. Nothing else is trusted: not the manifest, not package
+metadata, not `RECORD` files.
+
+**What it does not prove.** An unsigned hash proves only that the files
+match what you approved earlier. It doesn't say who wrote them or whether
+they're safe. Signatures were considered and rejected for this stage:
+verifying them needs a key distribution and revocation design, plus a
+crypto dependency or hand-written verification code, which this project
+can't maintain responsibly. Approving a plugin is a decision about the
+files you inspected.
+
+**Not covered:** dependencies of the plugin outside its root (other
+packages it imports are readable but not pinned), the Python interpreter,
+and XX-AGI itself.
+
+## 8. Residual risks
+
+| Risk | Impact | Status |
+|---|---|---|
+| UDP / pathname UNIX sockets unrestricted | Data exfiltration over UDP (for example DNS) by a trusted plugin | Not mitigable with Landlock; documented |
+| Whole import path readable | A plugin can read other installed packages' files | Accepted: needed to run Python |
+| Dependencies not fingerprinted | A changed dependency changes plugin behaviour without invalidating the approval | Accepted; pin dependencies at install |
+| Time-of-check/time-of-use between hashing and the worker's import | Someone who can write the plugin's files during the call could swap code. Requires write access to site-packages, which already defeats the model | Accepted; documented |
+| `RLIMIT_NPROC` ignored for root | Under root without Landlock (`--best-effort`), a plugin can spawn processes. With Landlock, execute is still denied | Run as a normal user |
+| Signal scoping requires ABI ≥ 6 | On kernels 6.7–6.11, a plugin can signal other processes of the same user | Documented; check `xx plugins inspect` |
+| Parent memory parsing a hostile reply | Measured: a 64 MiB reply of small integers peaks at 356 MB in the parent and takes 14.5 s to parse; 64 MiB of short strings peaks at 210 MB (0.4 s). Bounded, not small | Accepted for 0.3; a streaming parser would need a dependency or custom code |
+| Concurrent CLI invocations | Failure counts in `plugin_state.json` may lose updates. Writes are atomic, so the file stays valid | Documented |
+| Exception messages chosen by the plugin | Clipped and terminal-escaped, but could contain misleading text | Documented |
+| `--best-effort` | No filesystem or network restriction at all | Opt-in per plugin; shown in `inspect` |
+| Startup cost | About 0.4 s per plugin invocation (describe + run) against 0.1 s for a built-in, measured median of 10 | Accepted |
