@@ -184,7 +184,7 @@ See [TEST_RESULTS.md](TEST_RESULTS.md) for verbatim logs. Summary:
 | `-X dev -W error`, full suite (root) | 299 OK (skipped=1) | 299 OK (skipped=1) | 299 OK (skipped=1) | 299 OK (skipped=1) | 299 OK (skipped=1) |
 | `-X dev -W error`, full suite as `nobody` | not run (interpreter under `/root`) | not run (same) | 299 OK | 299 OK | 299 OK |
 | Each of the 11 modules alone | all OK | not run | not run | not run | all OK |
-| Fresh install from the release archive | see TEST_RESULTS §6 | | | | see TEST_RESULTS §6 |
+| Fresh install from the release archive (pip into new venv, release_check from the extracted tree) | PASS | not run | not run | not run | PASS |
 
 The 1 skip as root is the `chmod 000` test. The first `nobody` run found a
 test expectation that was too narrow, fixed in `d4d61df` (TEST_RESULTS §3).
@@ -236,3 +236,19 @@ streaming or depth-bounded reply parser to cap parent memory. Consider an
 optional dependency-pinning mode that fingerprints declared dependencies.
 Keep the same protocol and trust file, so these slot in behind
 `isolation.exchange` and `sandbox.apply_landlock`.
+
+## 11. Install and verify
+
+```bash
+sha256sum -c XX-AGI-Stage-0.3-Plugin-Isolation.zip.sha256
+unzip XX-AGI-Stage-0.3-Plugin-Isolation.zip
+cd XX-AGI-Stage-0.3-Plugin-Isolation
+python3 -m venv .venv && .venv/bin/pip install .
+.venv/bin/xx --version                       # xx 0.3.0
+scripts/release_check.sh python3             # compile, 3 runs, modules, smoke tests
+python3 - <<'PY'
+import sys; sys.path.insert(0, "src")
+from xxagi.sandbox import landlock_abi
+print("Landlock ABI", landlock_abi(), "(>= 4 needed for required enforcement)")
+PY
+```

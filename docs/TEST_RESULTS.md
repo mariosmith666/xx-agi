@@ -332,3 +332,50 @@ after restore: 0 changed source files
 and so did the 3 fail-closed tests, which check the reported enforcement.
 The 2 `CapabilityEnforcementTest` tests that still passed check the
 context contents and temp-dir removal, which don't depend on Landlock.
+
+## 6. Fresh install from the release archive
+
+The archive was built with `git archive` from the commit before this section
+was added. It was extracted into an empty directory, and installed with
+`pip install <dir>` into new virtual environments. `xx` was run from `/`.
+`scripts/release_check.sh` was then run from the extracted tree. The archive
+listing contained no `__pycache__`, `.pyc`, `egg-info`, virtual
+environment or editor files. The `egg-info` and `__pycache__` directories
+in the extracted tree afterwards were created by `pip install` and the test
+run.
+
+```
+CPython 3.9.25: pip install from archive: exit 0
+CPython 3.9.25: xx --version -> xx 0.3.0
+CPython 3.9.25: xx agents -> exit 0
+CPython 3.9.25: xx plugins -> no plugins installed in entry-point group xxagi.agents
+CPython 3.13.18: pip install from archive: exit 0
+CPython 3.13.18: xx --version -> xx 0.3.0
+CPython 3.13.18: xx agents -> exit 0
+CPython 3.13.18: xx plugins -> no plugins installed in entry-point group xxagi.agents
+release_check.sh from the extracted archive:
+=== CPython 3.9.25 (/root/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9)
+run 1: Ran 299 tests in 46.585s -> OK (skipped=1) (exit 0)
+run 2: Ran 299 tests in 47.586s -> OK (skipped=1) (exit 0)
+run 3: Ran 299 tests in 47.488s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 6.918s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 6.613s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.004s -> OK (exit 0)
+test_plugin_security module: Ran 60 tests in 21.916s -> OK (exit 0)
+=== CPython 3.13.18 (python3.13)
+run 1: Ran 299 tests in 62.735s -> OK (skipped=1) (exit 0)
+run 2: Ran 299 tests in 62.040s -> OK (skipped=1) (exit 0)
+run 3: Ran 299 tests in 61.773s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 8.312s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 13.642s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.003s -> OK (exit 0)
+test_plugin_security module: Ran 60 tests in 25.904s -> OK (exit 0)
+=== overall: PASS
+```
+
+The README plugin example (`mypkg` with `summarizer`, manifest shipped as
+package data) was also installed with `pip install` into a CPython 3.13
+venv next to XX-AGI and run end to end: `xx plugins` showed it as
+`untrusted`; `xx plugins trust summarizer` pinned it; `xx run summarizer
+"some long text" -o chars=9` printed `some long` (exit 0); `xx run
+summarizer " "` printed `xx: summarizer: summarizer needs input` (exit 2).
