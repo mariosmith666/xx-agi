@@ -363,7 +363,7 @@ The comparison and the probes that motivated it are in
 
 ### 6.3 What is *not* enforced
 
-- **Network, where enforcement is complete:** a plugin with `network`
+- **Network, even with full enforcement:** a plugin with `network`
   can send any data to the approved TCP ports, and **hostnames can't be
   resolved** (DNS uses UDP, and `/etc/resolv.conf` and `/etc/hosts` aren't
   readable). Connect by IP address. Without `network`, no socket can be
@@ -439,4 +439,4 @@ and XX-AGI itself.
 | Concurrent CLI invocations | Failure counts in `plugin_state.json` may lose updates. Writes are atomic, so the file stays valid | Documented |
 | Exception messages chosen by the plugin | Clipped and terminal-escaped, but could contain misleading text | Documented |
 | `--best-effort` | No filesystem or network restriction at all | Opt-in per plugin; shown in `inspect` |
-| Startup cost | About 0.4 s per plugin invocation (describe + run) against 0.1 s for a built-in, measured median of 10 | Accepted |
+| Startup cost | 0.41 s per plugin invocation (describe + run, CPython 3.13) against 0.10 s for a built-in, median of 10, re-measured for 0.3.1: the seccomp filter, capability drop and derived allowlist did not change it measurably | Accepted |
