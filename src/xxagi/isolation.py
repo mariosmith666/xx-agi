@@ -20,6 +20,7 @@ Guarantees (POSIX):
 from __future__ import annotations
 
 import os
+import re
 import selectors
 import shutil
 import signal
@@ -36,6 +37,13 @@ from .worker import MAX_REQUEST_BYTES, PROTOCOL
 
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 64 * 1024
+# Pre-parse budget: structural characters (, [ {) outside string literals.
+# A valid reply holds Result.data and Result.warnings, each validated in the
+# worker to <= strictjson.MAX_NODES values, plus a few hundred protocol
+# values; each structural character starts at most one value. Anything above
+# this is rejected before a single Python object is built for it.
+MAX_REPLY_STRUCTURE = 2 * strictjson.MAX_NODES + 65_536
+_DELIMITED = re.compile(r'"[^"]*"')
 _BOOTSTRAP = "import sys; sys.path[:0] = sys.argv[1:]; from xxagi.worker import main; main()"
 ERROR_KINDS = ("request", "sandbox", "import", "interface", "init", "agent_error", "exception",
                "contract")
@@ -166,7 +174,7 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
                               f"{'before responding' if not out else 'after responding'}", diagnostics)
         if not out:
             raise WorkerError("protocol", "worker exited without a response", diagnostics)
-        response = parse_response(bytes(out), diagnostics)
+        response = _decode_and_parse(out, diagnostics)
         return WorkerReply(response, diagnostics, response.get("enforcement") or {})
     finally:
         if proc is not None and proc.poll() is None:
@@ -192,15 +200,59 @@ def _diag(err: bytearray, dropped: int) -> str:
     return text + (f"\n[{dropped} more bytes of diagnostics dropped]" if dropped else "")
 
 
+def structure_count(text: str) -> int:
+    """Number of `,` `[` `{` outside JSON string literals. Linear time, C speed.
+
+    The fast path counts every occurrence (an upper bound). Only when that
+    exceeds the budget are strings removed: escape sequences first (`\\`
+    pairs, then `\"`), which leaves only delimiting quotes in valid JSON,
+    then each `"..."` pair. Every step is a single left-to-right pass, so
+    crafted input (for example an unterminated run of `\"`) can't make it
+    quadratic. More delimited strings than twice the budget is itself
+    over budget (each string is a value or the key of one), which bounds
+    the work of the last step. For invalid JSON the count may be wrong;
+    such text is rejected by the parser anyway."""
+    n = text.count(",") + text.count("[") + text.count("{")
+    if n <= MAX_REPLY_STRUCTURE:
+        return n
+    text = text.replace("\\\\", "").replace('\\"', "")
+    strings = text.count('"') // 2
+    if strings > 2 * MAX_REPLY_STRUCTURE:
+        # Each string is a value or a dict key (one per value), so no valid
+        # reply has this many; reject without materializing them.
+        return strings
+    bare = _DELIMITED.sub("", text) if strings else text
+    del text
+    return bare.count(",") + bare.count("[") + bare.count("{")
+
+
+def _decode_and_parse(out: bytearray, diagnostics: str = "") -> Dict[str, Any]:
+    """exchange()'s path: decode, release the raw buffer, then parse."""
+    try:
+        text = out.decode("utf-8")
+    except UnicodeDecodeError:
+        raise WorkerError("protocol", "malformed worker response: not UTF-8", diagnostics) from None
+    out.clear()  # the bytes aren't needed once decoded
+    return _parse_text(text, diagnostics)
+
+
 def parse_response(raw: bytes, diagnostics: str = "") -> Dict[str, Any]:
     """Decode and shape-check one worker response. Raises WorkerError."""
+    try:
+        text = bytes(raw).decode("utf-8")
+    except UnicodeDecodeError:
+        raise WorkerError("protocol", "malformed worker response: not UTF-8", diagnostics) from None
+    return _parse_text(text, diagnostics)
+
+
+def _parse_text(text: str, diagnostics: str) -> Dict[str, Any]:
     def bad(msg: str) -> WorkerError:
         return WorkerError("protocol", f"malformed worker response: {msg}", diagnostics)
 
+    if structure_count(text) > MAX_REPLY_STRUCTURE:
+        raise bad(f"more than {MAX_REPLY_STRUCTURE} JSON values")
     try:
-        obj = strict_loads(raw.decode("utf-8"))
-    except UnicodeDecodeError:
-        raise bad("not UTF-8") from None
+        obj = strict_loads(text)
     except (ValueError, RecursionError) as exc:
         raise bad(strictjson.clip(str(exc), 200)) from None
     if type(obj) is not dict or obj.get("protocol") != PROTOCOL or type(obj.get("ok")) is not bool:
