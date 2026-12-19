@@ -476,3 +476,55 @@ xx 0.3.1 /usr/bin/python3.11 as nobody: urandom ok 4; thread ok
 - **Threads:** for a non-root user, `RLIMIT_NPROC=0` also forbids threads.
   0.3.1 sets that limit only where seccomp is unavailable. Where seccomp is
   available, it blocks process creation instead and leaves threads alone.
+
+## 11. Fresh install from the release archive
+
+The archive was built with `git archive` from `f9d8aed`, the commit before
+this section was added. It was extracted into an empty directory. Checks
+on the archive:
+- its file list equals `git ls-files` (48 files);
+- it has no `__pycache__`, `.pyc`, `egg-info`, virtual environment or
+  editor files;
+- `src/` and `tests/` are identical to the repository.
+
+It was installed with `pip install <dir>` into new virtual environments,
+and `xx` was run from `/`. Then `scripts/release_check.sh` ran from the
+extracted tree. The 28 `smoke ok` lines per interpreter are left out.
+`overall: PASS` requires all of them.
+
+```
+CPython 3.9.25 (/root/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9): pip install from archive: exit 0
+CPython 3.9.25: xx --version -> xx 0.3.1
+CPython 3.9.25: xx agents -> exit 0
+CPython 3.9.25: xx plugins -> no plugins installed in entry-point group xxagi.agents
+CPython 3.13.18 (/usr/local/bin/python3.13): pip install from archive: exit 0
+CPython 3.13.18: xx --version -> xx 0.3.1
+CPython 3.13.18: xx agents -> exit 0
+CPython 3.13.18: xx plugins -> no plugins installed in entry-point group xxagi.agents
+release_check.sh from the extracted archive:
+=== CPython 3.9.25 (/root/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9)
+compileall: ok
+run 1: Ran 331 tests in 56.411s -> OK (skipped=1) (exit 0)
+run 2: Ran 331 tests in 53.434s -> OK (skipped=1) (exit 0)
+run 3: Ran 331 tests in 53.230s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 6.337s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 6.000s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.004s -> OK (exit 0)
+test_plugin_security module: Ran 60 tests in 20.123s -> OK (exit 0)
+test_sandbox_hardening module: Ran 32 tests in 9.246s -> OK (exit 0)
+=== overall: PASS
+=== CPython 3.13.18 (/usr/local/bin/python3.13)
+compileall: ok
+run 1: Ran 331 tests in 70.263s -> OK (skipped=1) (exit 0)
+run 2: Ran 331 tests in 67.148s -> OK (skipped=1) (exit 0)
+run 3: Ran 331 tests in 68.172s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 8.082s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 12.204s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.003s -> OK (exit 0)
+test_plugin_security module: Ran 60 tests in 25.447s -> OK (exit 0)
+test_sandbox_hardening module: Ran 32 tests in 10.732s -> OK (exit 0)
+=== overall: PASS
+```
+
+The final archive is rebuilt from the commit that adds this section. That
+commit changes only this file.
