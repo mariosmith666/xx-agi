@@ -51,7 +51,7 @@ def _parser() -> argparse.ArgumentParser:
     tr.add_argument("--port", type=int, action="append", default=[],
                     help="TCP port for the network capability (repeat for each)")
     tr.add_argument("--best-effort", action="store_true",
-                    help="allow running where kernel isolation (Landlock) is unavailable")
+                    help="allow running where kernel isolation (Landlock, seccomp) is unavailable")
     rs = psub.add_parser("reset", help="clear failure counts and quarantine")
     rs.add_argument("name", nargs="?")
     rs.add_argument("--all", action="store_true", help="reset every plugin")
