@@ -49,7 +49,7 @@ for py in "$@"; do
     echo "run $run: $(echo "$out" | grep -E '^Ran ') -> $(echo "$out" | tail -1) (exit $rc)"
     [ $rc -eq 0 ] || { status=1; echo "$out" | tail -30; }
   done
-  for mod in test_strict_json test_strict_json_limits test_strict_json_options test_plugin_security; do
+  for mod in test_strict_json test_strict_json_limits test_strict_json_options test_plugin_security test_sandbox_hardening; do
     out=$("$py" -m unittest discover -s tests -p "$mod.py" 2>&1); rc=$?
     echo "$mod module: $(echo "$out" | grep -E '^Ran ') -> $(echo "$out" | tail -1) (exit $rc)"
     [ $rc -eq 0 ] || status=1
