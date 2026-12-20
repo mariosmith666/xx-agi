@@ -209,21 +209,26 @@ class Plugin(Agent):
         elif cmd == "disk":
             where, mode, count, mib, hold = arg.split()
             base = ctx.temp_dir if where == "temp" else ctx.output_dir
-            chunk, keep = b"x" * (1 << 20), []
+            chunk, fds = b"x" * (1 << 20), []
+            if mode == "hidden":   # open the files, make their directories unreadable, then write
+                sub = os.path.join(base, "hidden", "deeper")
+                os.makedirs(sub)
+                fds = [os.open(os.path.join(sub, "f%05d" % i), os.O_CREAT | os.O_WRONLY, 0o600)
+                       for i in range(int(count))]
+                os.chmod(sub, 0)
+                os.chmod(os.path.dirname(sub), 0)
             for i in range(int(count)):
                 if mode == "memfd":
-                    fd = os.memfd_create("m%d" % i)
-                else:
+                    fds.append(os.memfd_create("m%d" % i))
+                elif mode != "hidden":
                     path = os.path.join(base, "f%05d" % i)
-                    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+                    fds.append(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
                     if mode == "unlinked":
                         os.unlink(path)
                 for _ in range(int(mib)):
-                    os.write(fd, chunk)
+                    os.write(fds[i], chunk)
                 if mode == "files":
-                    os.close(fd)
-                else:
-                    keep.append(fd)
+                    os.close(fds[i])
             time.sleep(float(hold))
             r["written"] = int(count)
         return Result(json.dumps(r))
@@ -454,6 +459,18 @@ class WriteLimitTest(RemediationTest):
         code, out, err, elapsed = self.run_disk(f"temp memfd 5 {self.MIB} 20")
         self.assert_limited(code, out, err)
         self.assertLess(elapsed, 15)
+
+    def test_unreadable_directory_does_not_hide_writes(self):
+        # As root the parent still reads the directory and counts the data;
+        # otherwise it can't measure it and fails the run. Either way the
+        # worker is killed and its temp storage is fully removed.
+        code, out, err, elapsed = self.run_disk(f"temp hidden 5 {self.MIB} 20")
+        self.assertEqual(code, 3, (out, err))
+        self.assertLess(elapsed, 15)
+        if os.geteuid() == 0:
+            self.assertIn("write limit exceeded", err)
+        else:
+            self.assertIn("write limit: cannot measure", err)
 
     def test_small_writes_unaffected(self):
         code, out, err, _ = self.run_disk("temp files 20 1 0")

@@ -236,9 +236,30 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
                 os.killpg(proc.pid, signal.SIGKILL)  # stragglers in the session
             except OSError:
                 pass
-        shutil.rmtree(work, ignore_errors=True)
+        _remove_tree(work)
         if temp_dir:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            _remove_tree(temp_dir)
+
+
+def _remove_tree(path: str) -> None:
+    """Delete a worker-writable tree, including directories the worker made
+    unreadable (chmod 000). Runs after the worker's process group is dead."""
+    shutil.rmtree(path, ignore_errors=True)
+    if not os.path.lexists(path) or os.path.islink(path):
+        return
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    for top, dirs, _ in os.walk(path):   # top-down: fix each directory before entering it
+        for name in dirs:
+            sub = os.path.join(top, name)
+            try:
+                if not os.path.islink(sub):
+                    os.chmod(sub, 0o700)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
 
 
 class _WriteMeter:
