@@ -150,6 +150,7 @@ class _Recorder(unittest.TextTestResult):
 
 
 def run(context, json_path):
+    json_path = os.path.abspath(json_path) if json_path else None  # before the chdir below
     _import_sandbox()
     os.chdir(TESTS)  # same working directory as `cd tests && python -m unittest`
     suite = unittest.defaultTestLoader.loadTestsFromNames(MODULES)
