@@ -526,8 +526,9 @@ test_sandbox_hardening module: Ran 32 tests in 10.732s -> OK (exit 0)
 === overall: PASS
 ```
 
-The final archive is rebuilt from the commit that adds this section. That
-commit changes only this file.
+This install test used the archive of `f9d8aed`. Later commits add the CI
+workflow (§12), its gate script and documentation. They don't change
+`src/` or `tests/`.
 
 ## 12. Independent CI verification (GitHub-hosted runners)
 
@@ -623,3 +624,41 @@ Each run's log has 184 `... ok` lines (92 × 2 contexts). No line ends in
 - **Runs 50560400132 and 50560403558** (`203ca91`): root passed 92/92
   with 0 skips. Unprivileged ran 92/92 OK, then hit the same summary-path
   script bug.
+
+## 13. Release archive provenance
+
+A record can't contain the IDs of CI runs on its own commit. Those runs
+start only after the commit is pushed. So this file names runs on earlier
+commits, and the release archive is tied to its exact commit in another
+way:
+
+- **The archive names its commit.** `git archive` writes the commit ID into
+  the ZIP comment. `unzip -z XX-AGI-Stage-0.3.1-Audit-Remediation.zip`
+  prints the full commit hash of the branch `claude/stage-0.3.1-audit-remediation`
+  it was built from.
+- **CI runs on that commit.** The `security-verification` workflow runs
+  on every push to the branch. The run for the archive's commit is listed
+  at `https://github.com/mariosmith666/xx-agi/actions`, with that commit
+  as its head.
+- **Contents can be checked without trusting the builder.** Clone the
+  repository, check out the commit from the ZIP comment, and `diff -r` the
+  checkout against the extracted archive. The archive holds the tracked
+  files only, with no `.git` folder.
+- **What the CI evidence in §12 covers.** The §12 runs are on `1b6cc08`.
+  Every commit after it changes documentation only (`docs/TEST_RESULTS.md`,
+  `docs/STAGE_0_3_1_REPORT.md`). `src/`, `tests/`, `scripts/` and the
+  workflow are byte-identical to `1b6cc08`. Check with
+  `git diff --stat 1b6cc08 <commit> -- src tests scripts .github`, which
+  prints nothing.
+- **Earlier archives are superseded.** Archives with SHA-256
+  `6a02c6b7…` (Stage 0.3), `887fcccb…` (commit `425b745`) and
+  `a4fe6d85…` (commit `00d4357`) are superseded by the one built from the
+  commit that adds this section.
+
+**An environment without Landlock** (ABI 0) gives `61 passed, 31 skipped`
+from `scripts/security_verify.py`, and the gate reports FAILED. That is
+expected, and it was reproduced here by faking ABI 0. ABI 1–3 gives
+`62 passed, 30 skipped`. `test_old_landlock_without_tcp_rules_is_not_enough`
+needs Landlock to exist at all, but needs no particular ABI. A pass needs
+ABI ≥ 6 and seccomp on x86_64 (§12).
+
