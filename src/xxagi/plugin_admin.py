@@ -16,7 +16,7 @@ from .agent import NAME_RE, ConfigError
 from .capabilities import CAPABILITIES, ENFORCEMENT, NETWORK, WRITE_OUTPUT
 from .integrity import IntegrityError, distribution_of, inspect_files
 from .registry import GROUP, Registry, _entry_points
-from .sandbox import landlock_abi
+from .sandbox import landlock_abi, seccomp_supported
 from .sanitize import safe_text
 
 
@@ -62,9 +62,12 @@ def inspect(reg: Registry, name: str) -> List[str]:
                      + (f"; grants {', '.join(rec.grants) or 'none'}; timeout {rec.timeout_seconds}s; "
                         f"memory {rec.memory_mb} MB; enforcement {rec.enforcement}"
                         if rec.decision == "trusted" else ""))
-    abi = landlock_abi()
-    lines.append(f"isolation:     worker process + resource limits; Landlock ABI {abi} "
-                 + ("(kernel-enforced filesystem and TCP rules)" if abi >= 4 else
+    abi, filt = landlock_abi(), seccomp_supported()
+    complete = abi >= 4 and filt
+    lines.append(f"isolation:     worker process + resource limits; Landlock ABI {abi}; seccomp "
+                 + ("available" if filt else "unavailable") + " "
+                 + ("(kernel-enforced filesystem, TCP-port, socket-type and process rules; "
+                    "capabilities dropped)" if complete else
                     "(INSUFFICIENT: plugins need enforcement 'best_effort' to run here)"))
     lines.append("note:          inspection reads files only; no plugin code was run")
     return lines

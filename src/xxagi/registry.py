@@ -39,7 +39,6 @@ from .agent import (NAME_RE, Agent, AgentError, AgentFailure, Context, Result, v
 from .capabilities import NETWORK, READ_ROOT, TEMP_STORAGE, WRITE_OUTPUT
 from .integrity import IntegrityError, PluginFiles, distribution_of, inspect_files, \
     parse_entry_point, search_path
-from .sandbox import SYSTEM_READ_PATHS
 from .options import KEY_RE, ChoiceOption, IntOption, Option
 from .sanitize import safe_text
 from .strictjson import clip, describe_exception
@@ -312,8 +311,9 @@ class Registry:
             "protocol": 1, "op": op,
             "plugin": {"name": entry.name, "module": entry.files.module, "attr": entry.files.attr},
             "limits": {"timeout_seconds": rec.timeout_seconds, "memory_mb": rec.memory_mb},
-            "sandbox": {"read": sorted(set(self.import_path) | set(isolation.python_read_paths())
-                                       | set(SYSTEM_READ_PATHS) | {entry.files.root} | set(read)),
+            # The worker adds the runtime paths its interpreter needs (stdlib,
+            # lib-dynload, shared-library directories); see sandbox.runtime_read_paths.
+            "sandbox": {"read": sorted(set(self.import_path) | {entry.files.root} | set(read)),
                         "write": list(write),
                         "network_ports": list(rec.network_ports) if NETWORK in rec.grants else None,
                         "required": rec.enforcement == "required"},

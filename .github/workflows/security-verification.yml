@@ -1,0 +1,116 @@
+# Stage 0.3.1 security verification: proves the Linux sandbox enforcement on a
+# fresh GitHub-hosted x86_64 runner, as an ordinary user and as root.
+#
+# A pass means: the platform offers Landlock ABI >= 4 and the x86_64 seccomp
+# filter, and all 92 tests of test_sandbox_hardening + test_plugin_security
+# ran and passed with 0 skipped, in both contexts. A skipped enforcement test
+# is a failure here, never a pass (scripts/security_verify.py).
+# Zero skips needs Landlock ABI >= 6: test_cannot_signal_the_cli_process
+# depends on signal scoping. On ABI 4-5 that test skips and this workflow fails.
+name: security-verification
+
+on:
+  push:
+    branches: [claude/stage-0.3.1-audit-remediation]
+  pull_request:
+    branches: [claude/stage-0.3-plugin-isolation]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-verification-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  enforcement:
+    name: sandbox enforcement (ubuntu-24.04 x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PY: /usr/bin/python3            # the runner's system CPython; no setup-python download
+      PYTHONDONTWRITEBYTECODE: "1"
+      ROOT_COPY: /opt/xx-agi-root      # root-owned copy for the root context (see below)
+    steps:
+      - name: Check out
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Describe the runner
+        timeout-minutes: 2
+        run: |
+          mkdir -p ci-logs
+          {
+            echo "uname: $(uname -a)"
+            echo "id: $(id)"
+            echo "python: $($PY -VV)"
+            echo "lsm: $(sudo -n cat /sys/kernel/security/lsm 2>&1)"
+            grep -E '^(Seccomp|NoNewPrivs|CapEff|CapBnd)' /proc/self/status
+            echo "kernel config (if shipped):"
+            grep -E '^CONFIG_(SECURITY_LANDLOCK|SECCOMP|SECCOMP_FILTER|LSM)=' "/boot/config-$(uname -r)" 2>&1 || true
+          } 2>&1 | tee ci-logs/runner.txt
+
+      - name: Prerequisites (unprivileged user)
+        id: prereq_user
+        timeout-minutes: 2
+        run: |
+          set -o pipefail
+          "$PY" -B scripts/security_verify.py prereqs --context unprivileged 2>&1 | tee ci-logs/prereqs-unprivileged.txt
+
+      # Root context. The worker drops every capability, including
+      # CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH, so a root-run worker reaches
+      # only what UID 0 reaches through ordinary permissions. The checkout is
+      # under /home/runner (mode 0750, owner runner), so a capability-less
+      # worker can't traverse it and refuses to start ("required path ...
+      # unavailable: Permission denied"; first run, 2026-12-20). That is the
+      # documented 0.3.1 behaviour, not a test problem. The root job therefore
+      # runs from a root-owned copy in /opt, like a normal root installation.
+      # Enforcement code and tests are identical.
+      - name: Root-owned copy of the checkout
+        id: root_copy
+        if: always()
+        timeout-minutes: 2
+        run: |
+          sudo -n rm -rf "$ROOT_COPY"
+          sudo -n cp -a "$GITHUB_WORKSPACE" "$ROOT_COPY"
+          sudo -n chown -R root:root "$ROOT_COPY"
+          sudo -n chmod 0755 "$ROOT_COPY"
+          ls -ld /opt "$ROOT_COPY" "$ROOT_COPY/src" | tee ci-logs/root-copy.txt
+          (cd "$ROOT_COPY" && sudo -n git -c safe.directory='*' status --short --untracked-files=no) | tee -a ci-logs/root-copy.txt
+
+      - name: Prerequisites (root)
+        id: prereq_root
+        if: always() && steps.root_copy.outcome == 'success'
+        timeout-minutes: 2
+        run: |
+          set -o pipefail
+          sudo -n env GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" PYTHONDONTWRITEBYTECODE=1 \
+            "$PY" -B "$ROOT_COPY/scripts/security_verify.py" prereqs --context root 2>&1 | tee ci-logs/prereqs-root.txt
+
+      - name: Enforcement tests (unprivileged user)
+        if: always() && steps.prereq_user.outcome == 'success'
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          "$PY" -B scripts/security_verify.py run --context unprivileged \
+            --json ci-logs/summary-unprivileged.json 2>&1 | tee ci-logs/tests-unprivileged.txt
+
+      - name: Enforcement tests (root, capability drop exercised)
+        if: always() && steps.prereq_root.outcome == 'success'
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          sudo -n env GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" PYTHONDONTWRITEBYTECODE=1 \
+            "$PY" -B "$ROOT_COPY/scripts/security_verify.py" run --context root \
+            --json "$GITHUB_WORKSPACE/ci-logs/summary-root.json" 2>&1 | tee ci-logs/tests-root.txt
+
+      - name: Keep the complete output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: security-verification-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-logs/
+          if-no-files-found: error
+          retention-days: 90

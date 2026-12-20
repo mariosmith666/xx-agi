@@ -1,4 +1,4 @@
-# Writing, Installing and Approving Plugins (Stage 0.3)
+# Writing, Installing and Approving Plugins (Stage 0.3.1)
 
 This guide is for plugin authors and for people who install plugins. The
 threat model, and what is and isn't enforced, are in
@@ -8,10 +8,12 @@ threat model, and what is and isn't enforced, are in
 Short version: a plugin is a Python package. It declares the capabilities it
 needs in a static manifest. Nothing runs until you approve it with
 `xx plugins trust`, which pins its files by hash and grants capabilities
-explicitly. Each call runs in a separate worker process. On Linux with
-Landlock (kernel 6.7 or newer for the network rules), the kernel enforces
-the filesystem and TCP restrictions. Without Landlock, the plugin is refused
-unless you explicitly accept running it unconfined (`--best-effort`).
+explicitly. Each call runs in a separate worker process. On Linux x86_64
+with Landlock (kernel 6.7 or newer) and seccomp, the kernel enforces the
+filesystem, TCP-port, socket-type and process restrictions, and the worker
+holds no capabilities, even when you run as root. Anywhere else, the plugin
+is refused unless you explicitly accept running it with whatever
+protection is available there (`--best-effort`).
 
 ## 1. Writing a plugin
 
@@ -106,15 +108,26 @@ granted.
 | `read_root` | Read files under the resolved `--root`, passed as `ctx.root` | Landlock read rule on that directory |
 | `temp_storage` | Read and write a private temporary directory, `ctx.temp_dir`, deleted after each call | Landlock read/write rule on that directory |
 | `write_output` | Create and write files under one directory chosen by the approver, `ctx.output_dir` | Landlock read/write rule on that directory |
-| `network` | Outgoing **TCP** connections to approved ports only | Landlock TCP connect rules (ABI 4 or newer). **UDP is not covered** |
+| `network` | Outgoing **TCP** connections (IPv4/IPv6) to approved ports only | Landlock TCP connect rules (ABI 4 or newer) for ports; seccomp allows only TCP sockets. UDP, UNIX, raw and other sockets stay denied |
 
 With no capabilities, a plugin can compute on its input and return a
-result. It can still read the Python installation, the import path and
-standard system library directories, which it needs to run at all.
+result. It can read only what its interpreter needs to run: the standard
+library, `lib-dynload`, the shared-library directories its process has
+mapped (for example `/usr/lib/x86_64-linux-gnu`), the plugin import path and
+its own files, plus time zone data, locale data, `/dev/urandom` and the
+loader cache if present. It can't read the interpreter binary, the rest of
+the installation prefix (`bin/`, `include/`, `share/`), `/usr/bin` or
+`/etc`. It can't create any socket except connected AF_UNIX stream pairs
+(`socket.socketpair()`).
 
-There is no capability for running programs or binding/listening on ports.
-Execution of files is denied everywhere, including `/usr/bin`, and TCP bind
-is always denied.
+There is no capability for running programs, creating processes,
+binding or listening on ports, UDP, or UNIX sockets:
+- Execution of files is denied everywhere, including `/usr/bin`.
+- `fork`, `subprocess` and `multiprocessing` with processes are denied.
+  Threads work.
+- TCP bind is always denied.
+- With `network`, **hostnames can't be resolved**: DNS uses UDP, and
+  `/etc/resolv.conf` isn't readable. Connect to IP addresses.
 
 ### 1.5 Entry point
 
@@ -153,8 +166,8 @@ fingerprint:   sha256:6db74302...a7048 (2 file(s))
 declared capabilities:
   read_root     read files and directories under --root (passed as ctx.root)
                 enforcement: Landlock read rule on the resolved root (kernel-enforced)
-trust record:  trusted since 2026-12-19T01:03:49Z; grants read_root; timeout 30s; memory 512 MB; enforcement required
-isolation:     worker process + resource limits; Landlock ABI 7 (kernel-enforced filesystem and TCP rules)
+trust record:  trusted since 2026-12-19T18:07:00Z; grants read_root; timeout 30s; memory 512 MB; enforcement required
+isolation:     worker process + resource limits; Landlock ABI 7; seccomp available (kernel-enforced filesystem, TCP-port, socket-type and process rules; capabilities dropped)
 note:          inspection reads files only; no plugin code was run
 ```
 
@@ -174,9 +187,12 @@ xx plugins trust NAME [--grant CAP]... [--timeout SECONDS] [--memory-mb MB]
   most 32) is required with `network`.
 - `--timeout`: wall-clock and CPU limit per call, 1–600 s (default 30).
   `--memory-mb`: address-space limit, 128–8192 (default 512).
-- `--best-effort`: allow the plugin to run where Landlock is unavailable.
-  The plugin then runs in a separate process with resource limits but
-  **without any filesystem or network restriction**. The default is
+- `--best-effort`: allow the plugin to run where Landlock (ABI ≥ 4) or the
+  seccomp filter (Linux x86_64 only) is unavailable. The plugin then runs
+  in a separate process with resource limits and **only the restrictions
+  that could be established**. Without Landlock, that means no filesystem
+  or TCP restriction. Without seccomp (for example on aarch64), UDP and UNIX
+  sockets are open, and capabilities aren't dropped. The default is
   `required`.
 - Approval pins the entry point (`module:attr`), the distribution
   (`name==version`) and the SHA-256 fingerprint of the plugin's files.
@@ -277,7 +293,9 @@ validated strictly:
 | Exceeds `--timeout` (wall or CPU) | worker killed, exit 3 | `agent_timeout` | yes |
 | Worker dies (signal, `os._exit`, memory/file-size limit) | exit 3 | `agent_crash` | yes |
 | Malformed, oversized (>64 MiB) or missing reply | exit 3 | `agent_protocol` | yes |
-| Sandbox required but unavailable on this machine | exit 3 | `agent_sandbox` | no (not the plugin's fault) |
+| Sandbox required but unavailable on this machine (the message names what is missing: Landlock rules, seccomp, capability drop), or a required path is missing | exit 3 | `agent_sandbox` | no (not the plugin's fault) |
+| Run as root, and a path the worker needs (interpreter, import path, plugin, `--root`, output directory) is reachable only through root's permission override: `required path '…' unavailable: Permission denied` | exit 3 | `agent_sandbox` | no |
+| The plugin tries something denied (opening a file, creating a socket or a process) | the call raises `PermissionError` in the plugin; uncaught → exit 3 | `agent_exception` | yes |
 | Worker couldn't be started | exit 3 | `agent_unavailable` | no |
 | Trust, files or state changed since the command started | exit 3 | `agent_blocked` | no |
 
@@ -307,3 +325,18 @@ validated strictly:
 
 Built-in agents, the `agents`/`run`/`pipe` commands, the `-o` rules, text and
 JSON output shapes and exit codes for built-ins are unchanged.
+
+## 6. Changes in Stage 0.3.1
+
+These can break plugins that worked under 0.3:
+
+| 0.3 | 0.3.1 | What to do |
+|---|---|---|
+| The whole interpreter prefix was readable (all of `/usr` for a distribution Python) | Only the derived runtime allowlist (§1.4) | Read data through `--root` (`read_root`) or ship it inside the plugin package |
+| UDP and UNIX sockets worked, even without `network` | Denied for every plugin | Use TCP to an approved port, by IP address |
+| `RLIMIT_NPROC=0` (threads failed for non-root users) | Process creation denied by seccomp; threads work | Nothing: threads are usable again |
+| A root-run worker could read any file root could | The worker has no capabilities, so as root it reaches only what UID 0 reaches through ordinary permissions (owner, group, other bits) | Keep the interpreter, plugins, `--root` and output directory root-owned or world-readable, or run as a normal user |
+| `required` needed Landlock ABI ≥ 4 | Also needs the seccomp filter and the capability drop (Linux x86_64) | On other architectures, approve with `--best-effort` only after reading §2.1 |
+
+Existing approvals stay valid. The fingerprint, the trust file format and
+the manifest are unchanged.

@@ -137,19 +137,35 @@ def main() -> None:
         from . import sandbox
 
         try:
+            # Order matters: derive paths while /proc is readable; lower the
+            # limits, then drop the capabilities that could raise them again;
+            # no-new-privileges; Landlock; finally the seccomp filter.
+            runtime, optional = ([], [])
+            if sandbox.landlock_abi() >= 1:
+                runtime, optional = sandbox.runtime_read_paths(sys.argv[1:])
             enforcement = {"rlimits": sandbox.apply_rlimits(
-                lim["timeout_seconds"] + 1, lim["memory_mb"] * 1024 * 1024, bool(box["write"]))}
-            enforcement.update(sandbox.apply_landlock(box["read"], box["write"], box["network_ports"]))
+                lim["timeout_seconds"] + 1, lim["memory_mb"] * 1024 * 1024, bool(box["write"]),
+                nproc_fallback=not sandbox.seccomp_supported())}
+            enforcement.update(sandbox.drop_capabilities())
+            sandbox.set_no_new_privs()
+            enforcement.update(sandbox.apply_landlock(sorted(set(box["read"]) | set(runtime)),
+                                                      box["write"], box["network_ports"], optional))
+            enforcement.update(sandbox.apply_seccomp(box["network_ports"] is not None))
         except Exception as exc:  # incl. SandboxError: never run a half-built sandbox
             response = {"protocol": PROTOCOL, "ok": False, "enforcement": enforcement,
                         "error": {"kind": "sandbox", "message": f"{type(exc).__name__}: {exc}"}}
-        if response is None and box["required"] and not (enforcement["filesystem"]
-                                                         and enforcement["network"]):
-            response = {"protocol": PROTOCOL, "ok": False, "enforcement": enforcement,
-                        "error": {"kind": "sandbox", "message":
-                                  f"required isolation unavailable (Landlock ABI "
-                                  f"{enforcement['landlock_abi']}; filesystem and TCP rules need "
-                                  f"ABI >= 4, Linux >= 6.7)"}}
+        if response is None and box["required"]:
+            missing = [label for key, label in (
+                ("filesystem", "Landlock filesystem rules"),
+                ("network", "Landlock TCP rules (ABI >= 4, Linux >= 6.7)"),
+                ("seccomp", "seccomp transport and process filter (Linux x86_64)"),
+                ("capabilities_dropped", "capability drop (Linux x86_64)")) if not enforcement.get(key)]
+            if missing:
+                response = {"protocol": PROTOCOL, "ok": False, "enforcement": enforcement,
+                            "error": {"kind": "sandbox", "message":
+                                      f"required isolation unavailable (Landlock ABI "
+                                      f"{enforcement.get('landlock_abi', 0)}): missing "
+                                      + "; ".join(missing)}}
         if response is None:
             # Import everything the worker needs before plugin code runs.
             from . import agent, options, strictjson  # noqa: F401

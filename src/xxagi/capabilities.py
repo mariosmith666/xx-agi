@@ -7,9 +7,10 @@ undeclared grant is a configuration error, and an ungranted declaration
 blocks the plugin. Nothing is granted implicitly.
 
 Enforcement happens in the worker process (`sandbox.py`). Where the kernel
-offers Landlock, the filesystem and TCP rules below are enforced by the
-kernel. Without Landlock they are not enforced at all, and a plugin runs
-only if its trust record opts into `"enforcement": "best_effort"`.
+offers Landlock (ABI >= 4) and the seccomp filter is available (Linux
+x86_64), the rules below are enforced by the kernel. Otherwise they are not
+fully enforced, and a plugin runs only if its trust record opts into
+`"enforcement": "best_effort"`.
 """
 from __future__ import annotations
 
@@ -35,6 +36,6 @@ ENFORCEMENT: Dict[str, str] = {
     READ_ROOT: "Landlock read rule on the resolved root (kernel-enforced)",
     TEMP_STORAGE: "Landlock read/write rule on the worker's private directory (kernel-enforced)",
     WRITE_OUTPUT: "Landlock read/write rule on the approved directory (kernel-enforced)",
-    NETWORK: "Landlock TCP connect rule per approved port (kernel-enforced, Landlock ABI >= 4); "
-             "UDP is not covered",
+    NETWORK: "Landlock TCP connect rule per approved port (Landlock ABI >= 4) and a seccomp "
+             "filter allowing only TCP sockets; UDP, UNIX, raw and other sockets stay denied",
 }

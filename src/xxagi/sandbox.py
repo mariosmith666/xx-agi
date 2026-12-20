@@ -1,27 +1,41 @@
 """Restrictions applied inside a plugin worker before plugin code is imported.
 
-Runs in the worker process only (see worker.py). Two layers:
+Runs in the worker process only (see worker.py), in this order:
 
-1. Resource limits (POSIX `setrlimit`, soft = hard so they can't be raised
-   again): CPU seconds, address space, open files, file size (0 unless a
-   write capability is granted), no core dumps, and no new processes
-   (`RLIMIT_NPROC` = 0; the kernel ignores this one for root).
+1. Resource limits (POSIX `setrlimit`, soft = hard): CPU seconds, address
+   space, open files, file size (0 unless a write capability is granted),
+   no core dumps. Where the seccomp filter (step 5) is unavailable,
+   `RLIMIT_NPROC` = 0 as a fallback against new processes (it also stops
+   threads, and UID 0 is exempt from it). Where seccomp is available, step 5
+   denies process creation for every UID and threads keep working.
 
-2. Landlock (Linux >= 5.13, unprivileged), via `ctypes` system calls:
-   * filesystem: read-only access to the Python installation, the import
-     path given by the parent and system library directories; read access
-     to --root only with `read_root`; write access only to the private temp
-     directory (`temp_storage`) and the approved output directory
-     (`write_output`); execute access nowhere, so `execve` fails everywhere;
+2. Capabilities (Linux x86_64): every capability is dropped from the
+   bounding, ambient, effective, permitted and inheritable sets, and the
+   result is verified with `capget`. Without `CAP_SYS_RESOURCE` even UID 0
+   can't raise the hard limits from step 1.
+
+3. `PR_SET_NO_NEW_PRIVS`.
+
+4. Landlock (Linux >= 5.13, unprivileged), via `ctypes` system calls:
+   * filesystem: read-only access to a derived runtime allowlist (see
+     `runtime_read_paths`), the import path given by the parent and, with
+     `read_root`, --root; write access only to the private temp directory
+     (`temp_storage`) and the approved output directory (`write_output`);
+     execute access nowhere;
    * network (ABI >= 4): TCP bind denied, TCP connect denied except to the
      approved ports (`network`);
    * scoping (ABI >= 6): no signals to, and no abstract-UNIX-socket
-     connections to, processes outside the sandbox (including the CLI);
+     connections to, processes outside the sandbox;
    * any Landlock domain also blocks ptrace of processes outside it.
 
-Not covered (documented in SECURITY_MODEL.md): UDP and other non-TCP
-sockets, pathname UNIX sockets, reading any file under the import path,
-time, CPU cache side channels, and everything on kernels without Landlock.
+5. seccomp-BPF (Linux x86_64 only; see `_seccomp_program`): `socket` only for
+   TCP over IPv4/IPv6 and only with the `network` capability; `socketpair`
+   only for AF_UNIX stream pairs; no io_uring; no fork, vfork or
+   non-thread clone; no x32 or foreign-ABI system calls.
+
+Not covered (documented in SECURITY_MODEL.md): reading files on the plugin
+import path, time and CPU side channels, kernel bugs, and anything on
+systems without Landlock and seccomp (macOS, Windows, other architectures).
 This is a containment layer for code the user chose to trust. It is not a
 guarantee against a determined attacker with a kernel exploit.
 """
@@ -29,8 +43,10 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
+import struct
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # --- Landlock UAPI (include/uapi/linux/landlock.h); syscall numbers are the
 # same on every architecture that has Landlock.
@@ -48,11 +64,15 @@ SCOPE_ABSTRACT_UNIX_SOCKET, SCOPE_SIGNAL = 1 << 0, 1 << 1
 
 _FILE_RIGHTS = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV
 
-# Read-only system locations needed by the interpreter (shared libraries,
-# locale and time zone data). They hold no user data.
-SYSTEM_READ_PATHS = ("/usr/lib", "/usr/lib64", "/lib", "/lib64", "/usr/local/lib",
-                     "/usr/share/zoneinfo", "/usr/lib/locale", "/etc/ld.so.cache",
-                     "/etc/localtime")
+# Optional read-only data: used if present, reported by name if absent.
+# /dev/urandom (os.urandom falls back to it on some builds, e.g. the uv
+# CPython 3.9/3.10 builds tested), time zone data (time.localtime,
+# zoneinfo), the C.UTF-8 locale on glibc older than 2.35, and the dynamic
+# loader cache (dlopen by soname).
+OPTIONAL_READ_PATHS = ("/dev/urandom", "/etc/ld.so.cache", "/etc/localtime", "/usr/share/zoneinfo",
+                       "/usr/lib/locale/C.utf8", "/usr/lib/locale/C.UTF-8")
+
+_SHARED_OBJECT_RE = re.compile(r"\.so(\.[0-9]+)*$")
 
 
 class _RulesetAttr(ctypes.Structure):
@@ -79,6 +99,15 @@ def _libc() -> Any:
     return libc
 
 
+def _err(what: str) -> SandboxError:
+    return SandboxError(f"{what} failed: {os.strerror(ctypes.get_errno())}")
+
+
+def _x86_64_linux() -> bool:
+    return (sys.platform.startswith("linux") and os.uname().machine == "x86_64"
+            and struct.calcsize("P") == 8)
+
+
 def landlock_abi() -> int:
     """Landlock ABI version offered by the kernel, 0 if unavailable."""
     if not sys.platform.startswith("linux"):
@@ -102,7 +131,9 @@ def _handled_fs(abi: int) -> int:
     return rights
 
 
-def apply_rlimits(cpu_seconds: int, memory_bytes: int, allow_file_writes: bool) -> Dict[str, Any]:
+# ------------------------------------------------------------------ rlimits
+def apply_rlimits(cpu_seconds: int, memory_bytes: int, allow_file_writes: bool,
+                  nproc_fallback: bool = True) -> Dict[str, Any]:
     import resource
 
     def lower(res: int, value: int) -> None:
@@ -116,24 +147,151 @@ def apply_rlimits(cpu_seconds: int, memory_bytes: int, allow_file_writes: bool) 
     lower(resource.RLIMIT_NOFILE, 64)
     lower(resource.RLIMIT_CORE, 0)
     lower(resource.RLIMIT_FSIZE, 64 * 1024 * 1024 if allow_file_writes else 0)
-    if hasattr(resource, "RLIMIT_NPROC"):
+    nproc = nproc_fallback and hasattr(resource, "RLIMIT_NPROC")
+    if nproc:
         lower(resource.RLIMIT_NPROC, 0)
     return {"cpu_seconds": cpu_seconds, "memory_bytes": memory_bytes, "open_files": 64,
             "file_size_bytes": 64 * 1024 * 1024 if allow_file_writes else 0,
-            "processes": 0, "processes_enforced": os.geteuid() != 0}
+            "nproc_zero": nproc, "nproc_applies": nproc and os.geteuid() != 0}
 
 
+# ------------------------------------------------------------- capabilities
+_PR_CAPBSET_READ, _PR_CAPBSET_DROP, _PR_CAP_AMBIENT, _PR_CAP_AMBIENT_CLEAR_ALL = 23, 24, 47, 4
+_CAP_VERSION_3 = 0x20080522
+_SYS_CAPGET, _SYS_CAPSET = 125, 126  # x86_64
+
+
+class _CapHeader(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+
+
+class _CapData(ctypes.Structure):
+    _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32),
+                ("inheritable", ctypes.c_uint32)]
+
+
+def _last_cap() -> int:
+    try:
+        with open("/proc/sys/kernel/cap_last_cap") as fh:
+            return int(fh.read())
+    except (OSError, ValueError):
+        return 63
+
+
+def capability_sets() -> Dict[str, int]:
+    """Effective, permitted, inheritable and bounding sets of this process."""
+    libc = _libc()
+    hdr, data = _CapHeader(_CAP_VERSION_3, 0), (_CapData * 2)()
+    if libc.syscall(_SYS_CAPGET, ctypes.byref(hdr), ctypes.byref(data)) != 0:
+        raise _err("capget")
+
+    def combine(field: str) -> int:
+        return getattr(data[0], field) | (getattr(data[1], field) << 32)
+
+    bounding = 0
+    for cap in range(_last_cap() + 1):
+        if libc.prctl(_PR_CAPBSET_READ, cap, 0, 0, 0) == 1:
+            bounding |= 1 << cap
+    return {"effective": combine("effective"), "permitted": combine("permitted"),
+            "inheritable": combine("inheritable"), "bounding": bounding}
+
+
+def drop_capabilities() -> Dict[str, Any]:
+    """Drop every capability, then verify. Raises SandboxError on failure.
+
+    The bounding set can be cleared only with CAP_SETPCAP (UID 0 has it).
+    For other users it is left as it is, which is harmless: they hold no
+    capabilities, and no-new-privileges (set next) stops execve from
+    granting any. Only implemented for x86_64 Linux (system call numbers).
+    """
+    if not _x86_64_linux():
+        return {"capabilities_dropped": False, "euid": os.geteuid()}
+    libc = _libc()
+    for cap in range(_last_cap() + 1):
+        if libc.prctl(_PR_CAPBSET_READ, cap, 0, 0, 0) == 1:
+            if libc.prctl(_PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 and os.geteuid() == 0:
+                raise _err(f"dropping capability {cap} from the bounding set")
+    libc.prctl(_PR_CAP_AMBIENT, _PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)  # EINVAL before Linux 4.3
+    hdr, data = _CapHeader(_CAP_VERSION_3, 0), (_CapData * 2)()
+    if libc.syscall(_SYS_CAPSET, ctypes.byref(hdr), ctypes.byref(data)) != 0:
+        raise _err("capset")
+    sets = capability_sets()
+    if sets["effective"] or sets["permitted"] or sets["inheritable"]:
+        raise SandboxError(f"capabilities remain after dropping: {sets}")
+    if os.geteuid() == 0 and sets["bounding"]:
+        raise SandboxError("capability bounding set not empty for UID 0")
+    return {"capabilities_dropped": True, "euid": os.geteuid(),
+            "bounding_set_empty": sets["bounding"] == 0}
+
+
+def set_no_new_privs() -> None:
+    if sys.platform.startswith("linux") and _libc().prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise _err("prctl(NO_NEW_PRIVS)")
+
+
+# --------------------------------------------------- runtime read allowlist
+def runtime_read_paths(import_path: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Locations the worker's interpreter needs after Landlock is applied.
+
+    Returns (required, optional). Required paths are derived from this
+    process, never from installation prefixes:
+      * the interpreter's own module path when started with `-I -S`
+        (sys.path minus the plugin import path): the standard library and
+        lib-dynload; entries that don't exist (pythonXY.zip) aren't used by
+        the interpreter either;
+      * the directory of every shared object mapped into this process
+        (libc, the loader, libpython, loaded extension modules), so that
+        extension modules imported later can load their libraries;
+      * the xxagi package directory.
+    A required location that can't be determined is an error, never skipped.
+    Optional paths (OPTIONAL_READ_PATHS) are returned as they are;
+    apply_landlock reports the absent ones by name.
+    """
+    import json  # stdlib, never frozen: locates the standard library directory
+
+    stdlib = os.path.dirname(os.path.dirname(os.path.realpath(json.__file__)))
+    given = {os.path.realpath(p) for p in import_path}
+    required = set()
+    for p in sys.path:
+        real = os.path.realpath(p)
+        if real not in given and os.path.exists(real):
+            required.add(real)
+    if stdlib not in required and stdlib not in given:
+        raise SandboxError(f"standard library directory {stdlib} is not on the interpreter path")
+    try:
+        with open("/proc/self/maps") as fh:
+            maps = fh.read()
+    except OSError as exc:
+        raise SandboxError(f"cannot read /proc/self/maps to find shared-library directories: "
+                           f"{exc.strerror}") from None
+    found = False
+    for line in maps.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) == 6 and parts[5].startswith("/") and _SHARED_OBJECT_RE.search(parts[5]):
+            required.add(os.path.dirname(os.path.realpath(parts[5])))
+            found = True
+    if not found:
+        raise SandboxError("no shared libraries found in /proc/self/maps")
+    required.add(os.path.dirname(os.path.realpath(__file__)))
+    return sorted(required), list(OPTIONAL_READ_PATHS)
+
+
+# ------------------------------------------------------------------ Landlock
 def apply_landlock(read_paths: Sequence[str], write_paths: Sequence[str],
-                   network_ports: Optional[Sequence[int]]) -> Dict[str, Any]:
+                   network_ports: Optional[Sequence[int]],
+                   optional_read_paths: Sequence[str] = ()) -> Dict[str, Any]:
     """Restrict this process with Landlock. Returns what is enforced.
 
     `network_ports=None` means no network at all; a list allows TCP connect
-    to exactly those ports. Raises SandboxError if Landlock is present but
-    a step fails (a partial sandbox is never reported as a full one).
+    to exactly those ports. Every path in `read_paths` and `write_paths` is
+    required: a missing one raises SandboxError (never silently skipped).
+    Paths in `optional_read_paths` that are missing are listed in
+    `optional_absent`. Raises SandboxError if Landlock is present but a step
+    fails (a partial sandbox is never reported as a full one).
     """
     abi = landlock_abi()
     report: Dict[str, Any] = {"landlock_abi": abi, "filesystem": False, "network": False,
-                              "scoped": False, "skipped_paths": 0}
+                              "scoped": False, "read_rules": 0, "optional_absent": []}
     if abi < 1:
         return report
     libc = _libc()
@@ -142,47 +300,171 @@ def apply_landlock(read_paths: Sequence[str], write_paths: Sequence[str],
     size = 8 if abi < 4 else (16 if abi < 6 else 24)
     ruleset = libc.syscall(_SYS_CREATE, ctypes.byref(attr), ctypes.c_size_t(size), ctypes.c_uint32(0))
     if ruleset < 0:
-        raise SandboxError(f"landlock_create_ruleset failed: {os.strerror(ctypes.get_errno())}")
+        raise _err("landlock_create_ruleset")
     try:
+        import stat as _stat
+
         handled = _handled_fs(abi)
         read_rights = FS_READ_FILE | FS_READ_DIR
         write_rights = (handled & ~(FS_EXECUTE | FS_MAKE_CHAR | FS_MAKE_BLOCK | FS_MAKE_FIFO
                                     | FS_MAKE_SOCK | FS_IOCTL_DEV))
-        rules: List[tuple] = [(p, read_rights) for p in read_paths]
-        rules += [(p, write_rights) for p in write_paths]
-        rules.append(("/dev/null", FS_READ_FILE | FS_WRITE_FILE))
-        for path, rights in rules:
+        rules: List[tuple] = [(p, read_rights, True) for p in read_paths]
+        rules += [(p, read_rights, False) for p in optional_read_paths]
+        rules += [(p, write_rights, True) for p in write_paths]
+        rules.append(("/dev/null", FS_READ_FILE | FS_WRITE_FILE, True))
+        for path, rights, required in rules:
             try:
                 fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
-            except OSError:
-                report["skipped_paths"] += 1  # absent on this system
+            except OSError as exc:
+                if required:
+                    raise SandboxError(f"required path {path!r} unavailable: {exc.strerror}") from None
+                report["optional_absent"].append(path)
                 continue
             try:
-                import stat as _stat
-
                 if not _stat.S_ISDIR(os.fstat(fd).st_mode):
                     rights &= _FILE_RIGHTS
                 rule = _PathBeneathAttr(rights & handled, fd)
-                rc = libc.syscall(_SYS_ADD_RULE, ctypes.c_int(ruleset),
-                                  ctypes.c_int(_RULE_PATH_BENEATH), ctypes.byref(rule),
-                                  ctypes.c_uint32(0))
-                if rc < 0:
-                    raise SandboxError(f"landlock_add_rule failed: {os.strerror(ctypes.get_errno())}")
+                if libc.syscall(_SYS_ADD_RULE, ctypes.c_int(ruleset), ctypes.c_int(_RULE_PATH_BENEATH),
+                                ctypes.byref(rule), ctypes.c_uint32(0)) < 0:
+                    raise _err(f"landlock_add_rule({path!r})")
+                if rights & FS_READ_FILE:
+                    report["read_rules"] += 1
             finally:
                 os.close(fd)
         if abi >= 4:
             for port in network_ports or ():
                 rule = _NetPortAttr(NET_CONNECT_TCP, port)
-                rc = libc.syscall(_SYS_ADD_RULE, ctypes.c_int(ruleset), ctypes.c_int(_RULE_NET_PORT),
-                                  ctypes.byref(rule), ctypes.c_uint32(0))
-                if rc < 0:
-                    raise SandboxError(f"landlock_add_rule (port) failed: "
-                                       f"{os.strerror(ctypes.get_errno())}")
-        if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-            raise SandboxError(f"prctl(NO_NEW_PRIVS) failed: {os.strerror(ctypes.get_errno())}")
+                if libc.syscall(_SYS_ADD_RULE, ctypes.c_int(ruleset), ctypes.c_int(_RULE_NET_PORT),
+                                ctypes.byref(rule), ctypes.c_uint32(0)) < 0:
+                    raise _err("landlock_add_rule (port)")
+        set_no_new_privs()
         if libc.syscall(_SYS_RESTRICT, ctypes.c_int(ruleset), ctypes.c_uint32(0)) < 0:
-            raise SandboxError(f"landlock_restrict_self failed: {os.strerror(ctypes.get_errno())}")
+            raise _err("landlock_restrict_self")
     finally:
         os.close(ruleset)
     report.update(filesystem=True, network=abi >= 4, scoped=abi >= 6)
     return report
+
+
+# ------------------------------------------------------------------ seccomp
+_AUDIT_ARCH_X86_64 = 0xC000003E
+_X32_SYSCALL_BIT = 0x40000000
+_NR = {"socket": 41, "socketpair": 53, "clone": 56, "fork": 57, "vfork": 58,
+       "io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427, "clone3": 435}
+_AF_UNIX, _AF_INET, _AF_INET6 = 1, 2, 10
+_SOCK_STREAM, _SOCK_TYPE_MASK, _IPPROTO_TCP = 1, 0xF, 6
+_CLONE_THREAD = 0x00010000
+_EACCES, _ENOSYS = 13, 38
+_RET_ALLOW, _RET_ERRNO = 0x7FFF0000, 0x00050000
+_LD_W_ABS, _JEQ, _JGE, _JSET, _AND, _RET = 0x20, 0x15, 0x35, 0x45, 0x54, 0x06
+_PR_GET_SECCOMP, _SYS_SECCOMP, _SECCOMP_SET_MODE_FILTER, _SECCOMP_FILTER_FLAG_TSYNC = 21, 317, 1, 1
+# struct seccomp_data: int nr; __u32 arch; __u64 ip; __u64 args[6]. Each
+# argument's low 32 bits come first (little-endian x86_64); the kernel reads
+# these arguments as int, so the low word is the whole value.
+_OFF_NR, _OFF_ARCH = 0, 4
+_OFF_ARG = (16, 24, 32, 40, 48, 56)
+
+
+def seccomp_supported() -> bool:
+    """True where the filter below is defined and the kernel offers seccomp.
+
+    Only x86_64 is supported: the filter uses x86_64 system call numbers and
+    is tested only there. Elsewhere no filter is installed, which is a
+    `sandbox` failure in required mode."""
+    if not _x86_64_linux():
+        return False
+    return _libc().prctl(_PR_GET_SECCOMP, 0, 0, 0, 0) >= 0
+
+
+def _seccomp_program(allow_tcp: bool) -> List[Tuple[int, int, int, int]]:
+    """Assemble the BPF filter. Jumps name labels, resolved at the end."""
+    deny, enosys, allow = "deny", "enosys", "allow"
+    prog: List[tuple] = [
+        (_LD_W_ABS, 0, 0, _OFF_ARCH),
+        (_JEQ, 0, deny, _AUDIT_ARCH_X86_64),       # i386 (int 0x80) and any other ABI
+        (_LD_W_ABS, 0, 0, _OFF_NR),
+        (_JGE, deny, 0, _X32_SYSCALL_BIT),         # x32 ABI
+        (_JEQ, "socket" if allow_tcp else deny, 0, _NR["socket"]),
+        (_JEQ, "socketpair", 0, _NR["socketpair"]),
+        (_JEQ, deny, 0, _NR["io_uring_setup"]),
+        (_JEQ, deny, 0, _NR["io_uring_enter"]),
+        (_JEQ, deny, 0, _NR["io_uring_register"]),
+        (_JEQ, deny, 0, _NR["fork"]),
+        (_JEQ, deny, 0, _NR["vfork"]),
+        (_JEQ, enosys, 0, _NR["clone3"]),          # flags are in memory; glibc falls back to clone
+        (_JEQ, "clone", 0, _NR["clone"]),
+        (_RET, 0, 0, _RET_ALLOW),
+        ("clone",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[0]),
+        (_JSET, allow, deny, _CLONE_THREAD),       # threads only
+    ]
+    if allow_tcp:
+        prog += [
+            ("socket",),
+            (_LD_W_ABS, 0, 0, _OFF_ARG[0]),
+            (_JEQ, "stype", 0, _AF_INET),
+            (_JEQ, "stype", deny, _AF_INET6),
+            ("stype",),
+            (_LD_W_ABS, 0, 0, _OFF_ARG[1]),
+            (_AND, 0, 0, _SOCK_TYPE_MASK),
+            (_JEQ, "sproto", deny, _SOCK_STREAM),
+            ("sproto",),
+            (_LD_W_ABS, 0, 0, _OFF_ARG[2]),
+            (_JEQ, allow, 0, 0),
+            (_JEQ, allow, deny, _IPPROTO_TCP),
+        ]
+    prog += [
+        ("socketpair",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[0]),
+        (_JEQ, "ptype", deny, _AF_UNIX),
+        ("ptype",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[1]),
+        (_AND, 0, 0, _SOCK_TYPE_MASK),
+        (_JEQ, allow, deny, _SOCK_STREAM),
+        ("allow",), (_RET, 0, 0, _RET_ALLOW),
+        ("deny",), (_RET, 0, 0, _RET_ERRNO | _EACCES),
+        ("enosys",), (_RET, 0, 0, _RET_ERRNO | _ENOSYS),
+    ]
+    labels: Dict[str, int] = {}
+    code: List[tuple] = []
+    for ins in prog:
+        if len(ins) == 1:
+            labels[ins[0]] = len(code)
+        else:
+            code.append(ins)
+    out = []
+    for i, (op, jt, jf, k) in enumerate(code):
+        def rel(target: Any) -> int:
+            if not isinstance(target, str):
+                return target
+            off = labels[target] - (i + 1)
+            if not 0 <= off <= 255:
+                raise SandboxError("seccomp program jump out of range")
+            return off
+        out.append((op, rel(jt), rel(jf), k))
+    return out
+
+
+class _SockFilter(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_uint8), ("jf", ctypes.c_uint8),
+                ("k", ctypes.c_uint32)]
+
+
+class _SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(_SockFilter))]
+
+
+def apply_seccomp(allow_tcp: bool) -> Dict[str, Any]:
+    """Install the network-transport and process-creation filter.
+
+    Needs no-new-privileges (set before). Returns {"seccomp": False} where
+    unsupported; raises SandboxError if supported but installation fails."""
+    if not seccomp_supported():
+        return {"seccomp": False}
+    program = _seccomp_program(allow_tcp)
+    filters = (_SockFilter * len(program))(*[_SockFilter(*ins) for ins in program])
+    fprog = _SockFprog(len(program), filters)
+    if _libc().syscall(_SYS_SECCOMP, ctypes.c_uint(_SECCOMP_SET_MODE_FILTER),
+                       ctypes.c_uint(_SECCOMP_FILTER_FLAG_TSYNC), ctypes.byref(fprog)) != 0:
+        raise _err("seccomp(SET_MODE_FILTER)")
+    return {"seccomp": True, "seccomp_tcp": allow_tcp}
