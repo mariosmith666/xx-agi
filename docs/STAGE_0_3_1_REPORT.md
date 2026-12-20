@@ -176,6 +176,11 @@ drop.
 **Remaining.**
 - The worker keeps UID 0 when the CLI runs as root. Files it creates are
   root-owned, inside granted directories only.
+- Without `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH`, a root-run worker
+  reaches only what UID 0 reaches through ordinary permissions. A plugin,
+  import path or `--root` inside another user's private directory makes it
+  refuse to start (fail-closed). The CI workflow found this; see
+  TEST_RESULTS §12.
 - Running as a normal user remains the recommendation.
 
 ## 5. Finding 4: parent memory while parsing a reply
@@ -294,7 +299,16 @@ No existing test was changed or removed.
 | Parent reply memory bounded | yes | §7 benchmark, `ReplyBoundTest`, M4 |
 | Security tests actually pass | 331/331 on 6 interpreters, 1 skip as root (chmod), 0 as `nobody`; nothing on the security path skipped here | `TEST_RESULTS.md` §2–§5 |
 
-## 10. Install and verify
+## 10. Independent verification (CI)
+
+The `security-verification` workflow runs on fresh GitHub-hosted
+`ubuntu-24.04` x86_64 runners, on two different kernels (Azure and AWS
+7.0, Landlock ABI 8). There, all 92 enforcement tests ran and passed with
+0 skipped, both as an unprivileged user and as root holding
+`CAP_SYS_RESOURCE`. The gate fails on any skip. Details and run IDs are in
+TEST_RESULTS §12.
+
+## 11. Install and verify
 
 ```bash
 sha256sum -c XX-AGI-Stage-0.3.1-Audit-Remediation.zip.sha256

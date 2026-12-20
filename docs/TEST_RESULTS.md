@@ -528,3 +528,98 @@ test_sandbox_hardening module: Ran 32 tests in 10.732s -> OK (exit 0)
 
 The final archive is rebuilt from the commit that adds this section. That
 commit changes only this file.
+
+## 12. Independent CI verification (GitHub-hosted runners)
+
+Workflow: `.github/workflows/security-verification.yml`. Gate:
+`scripts/security_verify.py`. It runs on a fresh `ubuntu-24.04` x86_64
+runner, using its system CPython 3.12.3. The only actions used are
+`actions/checkout` and `actions/upload-artifact`, pinned to commits.
+
+Each run does the following:
+1. Checks the prerequisites. Each one is a hard failure:
+   - Linux x86_64;
+   - Landlock ABI ≥ 4;
+   - seccomp filter support;
+   - `no_new_privs`;
+   - the privilege context: the runner user with `CapEff` 0; root with
+     capabilities.
+2. Runs `test_sandbox_hardening` and `test_plugin_security`. The gate fails
+   unless all of these hold:
+   - exactly 92 tests ran;
+   - 0 failures and 0 errors;
+   - **0 skipped**;
+   - 0 unexpected successes.
+
+It does this twice: once as the unprivileged runner user, and once as root.
+The complete output is kept as an artifact for 90 days.
+
+The gate was checked locally both ways:
+- With Landlock faked as ABI 3, the prerequisite step fails.
+- In that same faked setup, plain `unittest` reports `OK (skipped=30)`,
+  but the gate fails it: `30 skipped; 62 passed, not 92`.
+
+**Runner facts** (from the runs below):
+
+| | push run | pull_request run |
+|---|---|---|
+| kernel | `7.0.0-1020-azure` | `7.0.0-1018-aws` |
+| LSM list | `lockdown,capability,landlock,yama,apparmor,bpf,ima,evm` | same |
+| Landlock ABI | 8 | 8 |
+| seccomp filter | supported | supported |
+| unprivileged context | uid 1001, `CapEff 0000000000000000` | same |
+| root context | uid 0, `CapEff 000001ffffffffff` (**includes `CAP_SYS_RESOURCE`**) | same |
+
+Root on these runners holds `CAP_SYS_RESOURCE`, unlike root in the
+development container (§0). So the original 0.3 bypass, root raising its
+own hard limits, had its full precondition here. The following passed as
+root:
+- `test_hard_limits_cannot_be_raised`;
+- `test_no_capabilities_in_the_worker`;
+- `test_process_creation_denied_for_every_uid`.
+
+ABI 8 also means `test_cannot_signal_the_cli_process` (needs ABI ≥ 6) ran.
+It wasn't skipped.
+
+**Results**, commit `1b6cc08`, both runs `success`:
+
+```
+run 50560682750 (push, 7.0.0-1020-azure)
+Ran 92 tests in 29.279s
+OK
+SECURITY VERIFICATION PASSED: 92/92 enforcement tests ran and passed, 0 skipped (unprivileged)
+Ran 92 tests in 28.703s
+OK
+SECURITY VERIFICATION PASSED: 92/92 enforcement tests ran and passed, 0 skipped (root)
+
+run 50560688318 (pull_request, 7.0.0-1018-aws)
+Ran 92 tests in 31.256s
+OK
+SECURITY VERIFICATION PASSED: 92/92 enforcement tests ran and passed, 0 skipped (unprivileged)
+Ran 92 tests in 31.026s
+OK
+SECURITY VERIFICATION PASSED: 92/92 enforcement tests ran and passed, 0 skipped (root)
+```
+
+Each run's log has 184 `... ok` lines (92 × 2 contexts). No line ends in
+`skipped`, `FAIL` or `ERROR`.
+
+**Earlier runs that failed**, kept as evidence:
+- **Runs 50560076456 and 50560076506** (`99f5cb6`):
+  - Unprivileged: 92/92 passed with 0 skips. The step then failed because
+    the gate script wrote its summary to a relative path after changing
+    into `tests/`. That was a script bug, fixed in `1b6cc08`.
+  - Root: **47 failures and 5 errors.** All of them were `required path
+    '/home/runner/work/xx-agi/xx-agi/…' unavailable: Permission denied`.
+    The worker drops `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH`, so root
+    without them can't enter the checkout under `/home/runner` (mode
+    0750). The worker fails closed. The same failure was reproduced
+    locally (47 failures and 5 errors) with the repository inside a 0750
+    directory owned by `nobody`.
+  - This is the actual behaviour of 0.3.1. It is now documented in
+    SECURITY_MODEL §6.3 and PLUGINS. The root job now runs from a
+    root-owned copy in `/opt`, as a root installation would. Tests and
+    enforcement code were not changed.
+- **Runs 50560400132 and 50560403558** (`203ca91`): root passed 92/92
+  with 0 skips. Unprivileged ran 92/92 OK, then hit the same summary-path
+  script bug.
