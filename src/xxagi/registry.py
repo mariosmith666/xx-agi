@@ -323,7 +323,8 @@ class Registry:
         request.update(extra)
         try:
             reply = isolation.exchange(request, timeout=rec.timeout_seconds,
-                                       import_path=self.import_path, temp_dir=temp_dir)
+                                       import_path=self.import_path, temp_dir=temp_dir,
+                                       watch=list(write))
         except isolation.WorkerError as exc:
             if exc.diagnostics:
                 self.diagnostics.append((entry.name, exc.diagnostics))

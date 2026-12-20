@@ -57,6 +57,16 @@ _DELIMITED = re.compile(r'"[^"]*"')
 MAX_REPLY_TEXT_BYTES = 2 * MAX_RESPONSE_BYTES
 _WIDE4 = (re.compile(rb"[\xf0-\xf4]"), re.compile(rb"\\u[dD][89abAB]"))
 _WIDE2 = (re.compile(rb"[\xc4-\xef]"), re.compile(rb"\\u(?!00)[0-9A-Fa-f]{4}"))
+# Aggregate write limit (V5), enforced by sampling, not a filesystem quota.
+# The worker's writable directories (temp storage, write_output) are walked
+# while it runs and once after it exits, together with regular files the
+# worker holds open with no name left (unlinked, O_TMPFILE, memfd). Growth
+# over the state at start is limited; the worker is killed when a sample
+# exceeds a limit, so it can overshoot by what it writes between samples.
+MAX_WRITE_BYTES = 256 * 1024 * 1024   # allocated blocks (st_blocks * 512)
+MAX_WRITE_ENTRIES = 10_000            # new directory entries
+MAX_BASELINE_ENTRIES = 20_000         # larger write_output directories are refused
+WRITE_SAMPLE_INTERVAL = 0.02          # seconds; raised to 2x the walk time
 _BOOTSTRAP = "import sys; sys.path[:0] = sys.argv[1:]; from xxagi.worker import main; main()"
 ERROR_KINDS = ("request", "sandbox", "import", "interface", "init", "agent_error", "exception",
                "contract")
@@ -108,9 +118,10 @@ def _describe_exit(code: Optional[int]) -> str:
 
 
 def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
-             temp_dir: Optional[str] = None) -> WorkerReply:
+             temp_dir: Optional[str] = None, watch: List[str] = ()) -> WorkerReply:
     """Run one worker for `request`. `temp_dir` is created by the caller
-    (when the plugin gets temp storage) and is removed here."""
+    (when the plugin gets temp storage) and is removed here. `watch` lists
+    the worker's writable directories; their total growth is limited."""
     import json
 
     payload = json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -126,6 +137,13 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
     err = bytearray()
     dropped = 0
     try:
+        meter = None
+        if watch:
+            meter = _WriteMeter(list(watch))
+            if meter.base_entries > MAX_BASELINE_ENTRIES:
+                raise WorkerError("unavailable", f"write limit: a writable directory holds more "
+                                  f"than {MAX_BASELINE_ENTRIES} entries; use a smaller output "
+                                  "directory")
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, cwd=work, env=env, close_fds=True,
@@ -147,7 +165,17 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
                 _kill(proc)
                 raise WorkerError("timeout", f"no response within {timeout:g} s; worker killed",
                                   _diag(err, dropped))
-            for key, _ in sel.select(min(remaining, 1.0)):
+            if meter is not None:
+                if time.monotonic() >= meter.next_at:
+                    try:
+                        meter.check(proc.pid)
+                    except WorkerError as exc:
+                        _kill(proc)
+                        raise WorkerError(exc.kind, exc.message, _diag(err, dropped)) from None
+                wait = min(remaining, 1.0, max(meter.next_at - time.monotonic(), 0.0))
+            else:
+                wait = min(remaining, 1.0)
+            for key, _ in sel.select(wait):
                 if key.data == "in":
                     try:
                         n = os.write(proc.stdin.fileno(), view[:1 << 16])
@@ -182,6 +210,11 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
             raise WorkerError("timeout", f"worker did not exit within {timeout:g} s; killed",
                               _diag(err, dropped)) from None
         diagnostics = _diag(err, dropped)
+        if meter is not None:
+            try:
+                meter.check(None)   # what the worker left behind
+            except WorkerError as exc:
+                raise WorkerError(exc.kind, exc.message, diagnostics) from None
         if code != 0:
             raise WorkerError("crash", f"worker {_describe_exit(code)} "
                               f"{'before responding' if not out else 'after responding'}", diagnostics)
@@ -206,6 +239,83 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
         shutil.rmtree(work, ignore_errors=True)
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+class _WriteMeter:
+    """Disk use of the worker's writable directories plus its nameless open
+    files. Symlinks are not followed; hard links count once per name
+    (overcounting is the safe direction). A directory that can't be read
+    makes the measurement fail, which fails the run."""
+
+    def __init__(self, dirs: List[str]):
+        self.dirs = list(dirs)
+        try:
+            self.base_bytes, self.base_entries = self._walk(MAX_BASELINE_ENTRIES, "at start")
+        except WorkerError as exc:   # nothing was started yet
+            raise WorkerError("unavailable", exc.message.replace("; worker killed", "")) from None
+        self.next_at = 0.0
+
+    def _walk(self, max_entries: int, when: str):
+        total = entries = 0
+        stack = list(self.dirs)
+        while stack:
+            path = stack.pop()
+            try:
+                it = os.scandir(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise WorkerError("crash", f"write limit: cannot measure {path!r} {when} "
+                                  f"({exc.strerror}); worker killed") from None
+            with it:
+                for entry in it:
+                    entries += 1
+                    if entries > max_entries:
+                        return total, entries
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    total += st.st_blocks * 512
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+        return total, entries
+
+    @staticmethod
+    def _nameless(pid: int) -> int:
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except FileNotFoundError:   # the worker has exited
+            return 0
+        except OSError as exc:
+            raise WorkerError("crash", f"write limit: cannot read the worker's open files "
+                              f"({exc.strerror}); worker killed") from None
+        total = 0
+        for fd in fds:
+            try:
+                st = os.stat(f"{fd_dir}/{fd}")
+            except OSError:
+                continue
+            if st.st_nlink == 0 and (st.st_mode & 0o170000) == 0o100000:
+                total += st.st_blocks * 512
+        return total
+
+    def check(self, pid: Optional[int]) -> None:
+        """Raise WorkerError when growth exceeds a limit."""
+        started = time.monotonic()
+        total, entries = self._walk(self.base_entries + MAX_WRITE_ENTRIES, "while running")
+        if pid is not None:
+            total += self._nameless(pid)
+        grew, new = total - self.base_bytes, entries - self.base_entries
+        if new > MAX_WRITE_ENTRIES:
+            raise WorkerError("crash", f"write limit exceeded: more than {MAX_WRITE_ENTRIES} new "
+                              "files or directories; worker killed")
+        if grew > MAX_WRITE_BYTES:
+            raise WorkerError("crash", f"write limit exceeded: more than {MAX_WRITE_BYTES} bytes "
+                              "written in total; worker killed")
+        now = time.monotonic()
+        self.next_at = now + max(WRITE_SAMPLE_INTERVAL, 2 * (now - started))
 
 
 def _diag(err: bytearray, dropped: int) -> str:

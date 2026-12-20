@@ -206,6 +206,26 @@ class Plugin(Agent):
             r["pthread_kill_self"] = attempt(lambda: signal.pthread_kill(threading.get_ident(), signal.SIGUSR1))
             r["kill_parent"] = attempt(lambda: os.kill(os.getppid(), 0))
             r["kill_group"] = attempt(lambda: os.kill(0, 0))
+        elif cmd == "disk":
+            where, mode, count, mib, hold = arg.split()
+            base = ctx.temp_dir if where == "temp" else ctx.output_dir
+            chunk, keep = b"x" * (1 << 20), []
+            for i in range(int(count)):
+                if mode == "memfd":
+                    fd = os.memfd_create("m%d" % i)
+                else:
+                    path = os.path.join(base, "f%05d" % i)
+                    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+                    if mode == "unlinked":
+                        os.unlink(path)
+                for _ in range(int(mib)):
+                    os.write(fd, chunk)
+                if mode == "files":
+                    os.close(fd)
+                else:
+                    keep.append(fd)
+            time.sleep(float(hold))
+            r["written"] = int(count)
         return Result(json.dumps(r))
 '''
 
@@ -392,6 +412,82 @@ class SignalVectorTest(unittest.TestCase):
                 for name, state in res["_victims"].items():
                     self.assertEqual(state, "alive", f"{name}: {res[name]}")
                     self.assertEqual(res[name], "errno 13", name)
+
+
+def _plugin_temp_dirs():
+    import glob
+    import tempfile
+    return set(glob.glob(os.path.join(tempfile.gettempdir(), "xxagi-plugin-tmp-*")))
+
+
+@needs_sandbox
+class WriteLimitTest(RemediationTest):
+    """V5: total disk growth is limited, not only the size of each file."""
+    MIB = 60   # files stay under the 64 MiB RLIMIT_FSIZE
+
+    def run_disk(self, spec, caps=("temp_storage",), **approve):
+        self.make_probe(caps=caps, timeout=60, **approve)
+        before = _plugin_temp_dirs()
+        start = time.monotonic()
+        code, out, err = self.run_probe("disk " + spec)
+        elapsed = time.monotonic() - start
+        self.assertEqual(_plugin_temp_dirs() - before, set(), "temp storage left behind")
+        return code, out, err, elapsed
+
+    def assert_limited(self, code, out, err, what="bytes written in total"):
+        self.assertEqual(code, 3, (out, err))
+        self.assertIn("write limit exceeded", err)
+        self.assertIn(what, err)
+
+    def test_many_files_each_under_the_file_limit(self):
+        self.assert_limited(*self.run_disk(f"temp files 5 {self.MIB} 0")[:3])
+
+    def test_too_many_entries(self):
+        self.assert_limited(*self.run_disk("temp files 10001 0 0")[:3], what="new files or directories")
+
+    def test_unlinked_open_files_counted_while_running(self):
+        code, out, err, elapsed = self.run_disk(f"temp unlinked 5 {self.MIB} 20")
+        self.assert_limited(code, out, err)
+        self.assertLess(elapsed, 15, "killed while running, not after the 20 s hold")
+
+    def test_memfd_counted_while_running(self):
+        code, out, err, elapsed = self.run_disk(f"temp memfd 5 {self.MIB} 20")
+        self.assert_limited(code, out, err)
+        self.assertLess(elapsed, 15)
+
+    def test_small_writes_unaffected(self):
+        code, out, err, _ = self.run_disk("temp files 20 1 0")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["written"], 20)
+
+    def _output_dir(self, preexisting_mib=0, entries=0):
+        out_dir = self.mkdir("out")
+        if preexisting_mib:
+            with open(os.path.join(out_dir, "existing.bin"), "wb") as fh:
+                for _ in range(preexisting_mib):
+                    fh.write(b"e" * (1 << 20))
+        for i in range(entries):
+            open(os.path.join(out_dir, f"e{i}"), "w").close()
+        return out_dir
+
+    def test_output_growth_counted_preexisting_data_not(self):
+        out_dir = self._output_dir(preexisting_mib=200, entries=50)
+        code, out, err, _ = self.run_disk(f"out files 3 {self.MIB} 0", caps=("write_output",),
+                                          output_dir=out_dir)
+        self.assertEqual(code, 0, err)   # 180 MiB new on top of 200 MiB existing
+
+    def test_output_growth_over_limit(self):
+        out_dir = self._output_dir()
+        self.assert_limited(*self.run_disk(f"out files 5 {self.MIB} 0", caps=("write_output",),
+                                           output_dir=out_dir)[:3])
+
+    def test_oversized_output_directory_refused(self):
+        out_dir = self._output_dir(entries=isolation.MAX_BASELINE_ENTRIES + 1)
+        code, out, err, _ = self.run_disk("out files 1 0 0", caps=("write_output",),
+                                          output_dir=out_dir)
+        self.assertEqual(code, 3, (out, err))
+        self.assertIn(f"holds more than {isolation.MAX_BASELINE_ENTRIES} entries", err)
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "f00000")))
 
 
 # ------------------------------------------------------------------- V4
