@@ -62,6 +62,11 @@ def _status_field(name):
 
 
 def _import_sandbox():
+    # Same module path as `cd tests && python -m unittest`: drop this script's
+    # own directory (sys.path[0]), which would otherwise reach the plugin
+    # import path the tests hand to workers.
+    here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+    sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != here]
     sys.path[:0] = [SRC, TESTS]
     from xxagi import __version__, sandbox
     return __version__, sandbox

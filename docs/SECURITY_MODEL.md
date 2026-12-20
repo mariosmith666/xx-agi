@@ -393,6 +393,14 @@ The comparison and the probes that motivated it are in
   processes regardless of UID, and the capability drop removes what made
   root different (raising limits, raw sockets, DAC override). Running as a
   normal user remains the recommendation.
+- **Consequence of the capability drop for root:** without
+  `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH`, a root-run worker reaches
+  only what UID 0 can reach through ordinary permissions. A plugin, import
+  path, `--root` or output directory inside another user's private directory
+  (for example a checkout under a `0750` home directory) makes the worker
+  refuse to start: `required path '…' unavailable: Permission denied`
+  (exit 3, fail-closed). This was found by the CI security-verification
+  workflow, whose root job runs from a root-owned copy for that reason.
 
 ## 7. Identity and integrity
 

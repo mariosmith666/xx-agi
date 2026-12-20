@@ -31,6 +31,7 @@ jobs:
     env:
       PY: /usr/bin/python3            # the runner's system CPython; no setup-python download
       PYTHONDONTWRITEBYTECODE: "1"
+      ROOT_COPY: /opt/xx-agi-root      # root-owned copy for the root context (see below)
     steps:
       - name: Check out
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.3.1
@@ -58,14 +59,35 @@ jobs:
           set -o pipefail
           "$PY" -B scripts/security_verify.py prereqs --context unprivileged 2>&1 | tee ci-logs/prereqs-unprivileged.txt
 
+      # Root context. The worker drops every capability, including
+      # CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH, so a root-run worker reaches
+      # only what UID 0 reaches through ordinary permissions. The checkout is
+      # under /home/runner (mode 0750, owner runner), so a capability-less
+      # worker can't traverse it and refuses to start ("required path ...
+      # unavailable: Permission denied"; first run, 2026-12-20). That is the
+      # documented 0.3.1 behaviour, not a test problem. The root job therefore
+      # runs from a root-owned copy in /opt, like a normal root installation.
+      # Enforcement code and tests are identical.
+      - name: Root-owned copy of the checkout
+        id: root_copy
+        if: always()
+        timeout-minutes: 2
+        run: |
+          sudo -n rm -rf "$ROOT_COPY"
+          sudo -n cp -a "$GITHUB_WORKSPACE" "$ROOT_COPY"
+          sudo -n chown -R root:root "$ROOT_COPY"
+          sudo -n chmod 0755 "$ROOT_COPY"
+          ls -ld /opt "$ROOT_COPY" "$ROOT_COPY/src" | tee ci-logs/root-copy.txt
+          (cd "$ROOT_COPY" && sudo -n git -c safe.directory='*' status --short --untracked-files=no) | tee -a ci-logs/root-copy.txt
+
       - name: Prerequisites (root)
         id: prereq_root
-        if: always()
+        if: always() && steps.root_copy.outcome == 'success'
         timeout-minutes: 2
         run: |
           set -o pipefail
           sudo -n env GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" PYTHONDONTWRITEBYTECODE=1 \
-            "$PY" -B scripts/security_verify.py prereqs --context root 2>&1 | tee ci-logs/prereqs-root.txt
+            "$PY" -B "$ROOT_COPY/scripts/security_verify.py" prereqs --context root 2>&1 | tee ci-logs/prereqs-root.txt
 
       - name: Enforcement tests (unprivileged user)
         if: always() && steps.prereq_user.outcome == 'success'
@@ -81,8 +103,8 @@ jobs:
         run: |
           set -o pipefail
           sudo -n env GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" PYTHONDONTWRITEBYTECODE=1 \
-            "$PY" -B scripts/security_verify.py run --context root \
-            --json ci-logs/summary-root.json 2>&1 | tee ci-logs/tests-root.txt
+            "$PY" -B "$ROOT_COPY/scripts/security_verify.py" run --context root \
+            --json "$GITHUB_WORKSPACE/ci-logs/summary-root.json" 2>&1 | tee ci-logs/tests-root.txt
 
       - name: Keep the complete output
         if: always()

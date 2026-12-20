@@ -294,6 +294,7 @@ validated strictly:
 | Worker dies (signal, `os._exit`, memory/file-size limit) | exit 3 | `agent_crash` | yes |
 | Malformed, oversized (>64 MiB) or missing reply | exit 3 | `agent_protocol` | yes |
 | Sandbox required but unavailable on this machine (the message names what is missing: Landlock rules, seccomp, capability drop), or a required path is missing | exit 3 | `agent_sandbox` | no (not the plugin's fault) |
+| Run as root, and a path the worker needs (interpreter, import path, plugin, `--root`, output directory) is reachable only through root's permission override: `required path '…' unavailable: Permission denied` | exit 3 | `agent_sandbox` | no |
 | The plugin tries something denied (opening a file, creating a socket or a process) | the call raises `PermissionError` in the plugin; uncaught → exit 3 | `agent_exception` | yes |
 | Worker couldn't be started | exit 3 | `agent_unavailable` | no |
 | Trust, files or state changed since the command started | exit 3 | `agent_blocked` | no |
@@ -334,6 +335,7 @@ These can break plugins that worked under 0.3:
 | The whole interpreter prefix was readable (all of `/usr` for a distribution Python) | Only the derived runtime allowlist (§1.4) | Read data through `--root` (`read_root`) or ship it inside the plugin package |
 | UDP and UNIX sockets worked, even without `network` | Denied for every plugin | Use TCP to an approved port, by IP address |
 | `RLIMIT_NPROC=0` (threads failed for non-root users) | Process creation denied by seccomp; threads work | Nothing: threads are usable again |
+| A root-run worker could read any file root could | The worker has no capabilities, so as root it reaches only what UID 0 reaches through ordinary permissions (owner, group, other bits) | Keep the interpreter, plugins, `--root` and output directory root-owned or world-readable, or run as a normal user |
 | `required` needed Landlock ABI ≥ 4 | Also needs the seccomp filter and the capability drop (Linux x86_64) | On other architectures, approve with `--best-effort` only after reading §2.1 |
 
 Existing approvals stay valid. The fingerprint, the trust file format and
