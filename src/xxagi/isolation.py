@@ -8,8 +8,9 @@ Guarantees (POSIX):
   stdout and stderr as pipes. No shell is involved; the command line is
   fixed and the only variable parts are import-path entries.
 * Bounded: the request is at most `worker.MAX_REQUEST_BYTES`, the response
-  at most `MAX_RESPONSE_BYTES`, stderr diagnostics are capped at
-  `MAX_DIAGNOSTIC_BYTES` (the rest is drained and dropped), and the whole
+  at most `MAX_RESPONSE_BYTES` and, scaled by its widest possible character
+  width, at most `MAX_REPLY_TEXT_BYTES` (checked before decoding), stderr
+  diagnostics are capped at `MAX_DIAGNOSTIC_BYTES` (the rest is drained and dropped), and the whole
   exchange has a wall-clock deadline. Exceeding a limit kills the worker.
 * The worker's process group is killed and its private directory deleted in
   every case, including timeouts, crashes and exceptions in this module.
@@ -44,6 +45,18 @@ MAX_DIAGNOSTIC_BYTES = 64 * 1024
 # this is rejected before a single Python object is built for it.
 MAX_REPLY_STRUCTURE = 2 * strictjson.MAX_NODES + 65_536
 _DELIMITED = re.compile(r'"[^"]*"')
+# Text budget (V4). CPython stores a str with 1, 2 or 4 bytes per character,
+# chosen by its widest character, and a parsed string value has the width of
+# its widest decoded character, which a `\uXXXX` escape can raise without any
+# wide byte in the reply. The width is estimated from the raw bytes before
+# decoding, conservatively (an escaped backslash followed by `u` counts as
+# an escape), and `len(raw) * width` may not exceed this budget. Peak memory
+# while parsing is then about twice the budget plus per-object overhead;
+# see SECURITY_MODEL.md for the measured figures. This is a structural
+# budget, not a strict memory ceiling: the parent sets no RLIMIT_AS.
+MAX_REPLY_TEXT_BYTES = 2 * MAX_RESPONSE_BYTES
+_WIDE4 = (re.compile(rb"[\xf0-\xf4]"), re.compile(rb"\\u[dD][89abAB]"))
+_WIDE2 = (re.compile(rb"[\xc4-\xef]"), re.compile(rb"\\u(?!00)[0-9A-Fa-f]{4}"))
 _BOOTSTRAP = "import sys; sys.path[:0] = sys.argv[1:]; from xxagi.worker import main; main()"
 ERROR_KINDS = ("request", "sandbox", "import", "interface", "init", "agent_error", "exception",
                "contract")
@@ -226,8 +239,28 @@ def structure_count(text: str) -> int:
     return bare.count(",") + bare.count("[") + bare.count("{")
 
 
+def text_width(raw) -> int:
+    """Upper bound on bytes per character of the decoded text and of any
+    string parsed from it: 4, 2 or 1."""
+    if any(p.search(raw) for p in _WIDE4):
+        return 4
+    if any(p.search(raw) for p in _WIDE2):
+        return 2
+    return 1
+
+
+def _check_text_budget(raw, diagnostics: str) -> None:
+    width = text_width(raw)
+    if len(raw) * width > MAX_REPLY_TEXT_BYTES:
+        raise WorkerError("protocol", f"malformed worker response: {len(raw)} bytes at "
+                          f"{width} bytes per character exceed the {MAX_REPLY_TEXT_BYTES}-byte "
+                          "text budget", diagnostics)
+
+
 def _decode_and_parse(out: bytearray, diagnostics: str = "") -> Dict[str, Any]:
-    """exchange()'s path: decode, release the raw buffer, then parse."""
+    """exchange()'s path: check the text budget, decode, release the raw
+    buffer, then parse."""
+    _check_text_budget(out, diagnostics)
     try:
         text = out.decode("utf-8")
     except UnicodeDecodeError:
@@ -238,6 +271,7 @@ def _decode_and_parse(out: bytearray, diagnostics: str = "") -> Dict[str, Any]:
 
 def parse_response(raw: bytes, diagnostics: str = "") -> Dict[str, Any]:
     """Decode and shape-check one worker response. Raises WorkerError."""
+    _check_text_budget(raw, diagnostics)
     try:
         text = bytes(raw).decode("utf-8")
     except UnicodeDecodeError:

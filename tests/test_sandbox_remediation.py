@@ -394,5 +394,81 @@ class SignalVectorTest(unittest.TestCase):
                     self.assertEqual(res[name], "errno 13", name)
 
 
+# ------------------------------------------------------------------- V4
+_HEAD = b'{"protocol":%d,"ok":true,"enforcement":{},"result":{"output":"' % isolation.PROTOCOL
+_TAIL = b'","ok":true,"warnings":[],"data":{}}}'
+_EMOJI = "\U0001F600".encode()
+
+
+def _reply(size, body_tail, fill=b"a"):
+    room = size - len(_HEAD) - len(_TAIL) - len(body_tail)
+    return bytearray(_HEAD + fill * room + body_tail + _TAIL)
+
+
+def _parse_peak(buf):
+    """(accepted?, message, tracemalloc peak in bytes) for exchange()'s parse path."""
+    import gc
+    gc.collect()
+    tracemalloc.start()
+    try:
+        isolation._decode_and_parse(buf, "")
+        result = (True, "")
+    except isolation.WorkerError as exc:
+        result = (False, f"{exc.kind}: {exc.message}")
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    return result + (peak,)
+
+
+class ReplyBudgetTest(unittest.TestCase):
+    """V4: wide characters can't multiply a 64 MiB reply into ~537 MB."""
+    CAP = isolation.MAX_RESPONSE_BYTES
+    # Accepted replies peaked at <= 319 MB (4.8x) in measurement; the
+    # baseline reached 537 MB (8.0x). 6x leaves room for interpreter
+    # differences and still fails on the baseline.
+    PEAK_LIMIT = 6 * isolation.MAX_RESPONSE_BYTES
+
+    def test_text_width(self):
+        w = isolation.text_width
+        self.assertEqual(w(b"plain \\n \\u00e9 \xc3\xa9"), 1)
+        self.assertEqual(w("\u4e00".encode()), 2)
+        self.assertEqual(w(b"\\u4E00"), 2)
+        self.assertEqual(w(b"\\u0100"), 2)
+        self.assertEqual(w(_EMOJI), 4)
+        for esc in (b"\\ud83d", b"\\uD83D", b"\\uDBFF", b"\\ud800"):
+            self.assertEqual(w(esc), 4, esc)     # high surrogate: may start an astral pair
+        self.assertEqual(w(b"\\udc00"), 2)      # a lone low surrogate decodes to one BMP code point
+
+    def test_wide_64_mib_reply_rejected_before_decoding(self):
+        for label, tail in (("raw astral", _EMOJI), ("escape", b"\\ud83d\\ude00"),
+                            ("upper escape", b"\\uD83D\\uDE00")):
+            with self.subTest(label):
+                buf = _reply(self.CAP, tail)
+                ok, msg, peak = _parse_peak(buf)
+                self.assertFalse(ok)
+                self.assertIn("protocol: ", msg)
+                self.assertIn("text budget", msg)
+                # Nothing beyond the raw buffer was allocated.
+                self.assertLess(peak, 8 * 1024 * 1024, peak)
+
+    def test_accepted_worst_cases_stay_under_measured_bound(self):
+        half = self.CAP // 2
+        cases = (("astral at half size", _reply(half, _EMOJI)),
+                 ("astral escape at half size", _reply(half, b"\\ud83d\\ude00")),
+                 ("BMP at full size", _reply(self.CAP, "\u4e00".encode())),
+                 ("BMP escape at full size", _reply(self.CAP, b"\\u4e00")),
+                 ("ASCII at full size", _reply(self.CAP, b"")))
+        for label, buf in cases:
+            with self.subTest(label):
+                ok, msg, peak = _parse_peak(buf)
+                self.assertTrue(ok, msg)
+                self.assertLess(peak, self.PEAK_LIMIT, f"{label}: {peak / 1e6:.0f} MB")
+
+    def test_parse_response_applies_the_same_budget(self):
+        with self.assertRaises(isolation.WorkerError) as cm:
+            isolation.parse_response(bytes(_reply(self.CAP, _EMOJI)))
+        self.assertIn("text budget", cm.exception.message)
+
+
 if __name__ == "__main__":
     unittest.main()
