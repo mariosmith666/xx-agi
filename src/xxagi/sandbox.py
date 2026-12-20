@@ -349,18 +349,29 @@ def apply_landlock(read_paths: Sequence[str], write_paths: Sequence[str],
 # ------------------------------------------------------------------ seccomp
 _AUDIT_ARCH_X86_64 = 0xC000003E
 _X32_SYSCALL_BIT = 0x40000000
-_NR = {"socket": 41, "socketpair": 53, "clone": 56, "fork": 57, "vfork": 58,
-       "io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427, "clone3": 435}
+# x86_64 system call numbers (arch/x86/entry/syscalls/syscall_64.tbl).
+_NR = {"ioctl": 16, "accept": 43, "socket": 41, "listen": 50, "socketpair": 53, "clone": 56,
+       "fork": 57, "vfork": 58, "kill": 62, "fcntl": 72, "rt_sigqueueinfo": 129, "tkill": 200,
+       "tgkill": 234, "unshare": 272, "accept4": 288, "rt_tgsigqueueinfo": 297, "setns": 308,
+       "pidfd_send_signal": 424, "io_uring_setup": 425, "io_uring_enter": 426,
+       "io_uring_register": 427, "pidfd_open": 434, "clone3": 435, "pidfd_getfd": 438}
 _AF_UNIX, _AF_INET, _AF_INET6 = 1, 2, 10
 _SOCK_STREAM, _SOCK_TYPE_MASK, _IPPROTO_TCP = 1, 0xF, 6
 _CLONE_THREAD = 0x00010000
+# CLONE_NEWNS | NEWCGROUP | NEWUTS | NEWIPC | NEWUSER | NEWPID | NEWNET. (CLONE_NEWTIME,
+# 0x80, exists only for unshare/clone3, both denied; in clone() 0x80 is part of CSIGNAL.)
+_CLONE_NEW_MASK = 0x7E020000
+_F_SETOWN, _F_SETSIG, _F_SETOWN_EX = 8, 10, 15
+_FIOSETOWN, _SIOCSPGRP, _TIOCSPGRP = 0x8901, 0x8902, 0x5410
 _EACCES, _ENOSYS = 13, 38
 _RET_ALLOW, _RET_ERRNO = 0x7FFF0000, 0x00050000
 _LD_W_ABS, _JEQ, _JGE, _JSET, _AND, _RET = 0x20, 0x15, 0x35, 0x45, 0x54, 0x06
 _PR_GET_SECCOMP, _SYS_SECCOMP, _SECCOMP_SET_MODE_FILTER, _SECCOMP_FILTER_FLAG_TSYNC = 21, 317, 1, 1
 # struct seccomp_data: int nr; __u32 arch; __u64 ip; __u64 args[6]. Each
-# argument's low 32 bits come first (little-endian x86_64); the kernel reads
-# these arguments as int, so the low word is the whole value.
+# argument's low 32 bits come first (little-endian x86_64). Every argument
+# checked here is an int or unsigned int in the kernel (pid, tgid, fcntl and
+# ioctl command), which the kernel truncates to its low 32 bits, so the low
+# word is exactly the value the kernel acts on.
 _OFF_NR, _OFF_ARCH = 0, 4
 _OFF_ARG = (16, 24, 32, 40, 48, 56)
 
@@ -376,27 +387,68 @@ def seccomp_supported() -> bool:
     return _libc().prctl(_PR_GET_SECCOMP, 0, 0, 0, 0) >= 0
 
 
-def _seccomp_program(allow_tcp: bool) -> List[Tuple[int, int, int, int]]:
-    """Assemble the BPF filter. Jumps name labels, resolved at the end."""
+def _seccomp_program(allow_tcp: bool, self_pid: int) -> List[Tuple[int, int, int, int]]:
+    """Assemble the BPF filter. Jumps name labels, resolved at the end.
+
+    Denied (EACCES) unless stated:
+      * any non-x86_64 ABI (i386 `int 0x80`) and x32 system calls;
+      * sockets: `socket` except TCP with the network capability;
+        `socketpair` except AF_UNIX stream; `listen`, `accept`, `accept4`
+        (a kernel-chosen port would bypass Landlock's bind rule); io_uring;
+      * processes and namespaces: `fork`, `vfork`, `clone` without
+        CLONE_THREAD or with any CLONE_NEW* flag, `unshare`, `setns`;
+        `clone3` returns ENOSYS so libc falls back to the inspectable `clone`;
+      * signals to anything but this process: `kill`, `tgkill`,
+        `rt_sigqueueinfo` and `rt_tgsigqueueinfo` unless the target pid/tgid
+        is `self_pid` (so pid 0, -1 and process groups are denied); `tkill`
+        and the pidfd calls always; SIGIO/SIGURG ownership (`fcntl`
+        F_SETOWN, F_SETOWN_EX, F_SETSIG; `ioctl` FIOSETOWN, SIOCSPGRP,
+        TIOCSPGRP).
+    Everything else is allowed; Landlock and the capability drop still apply.
+    """
+    if not 0 < self_pid < 2 ** 31:
+        raise SandboxError(f"invalid pid {self_pid} for the seccomp signal rule")
     deny, enosys, allow = "deny", "enosys", "allow"
+    n = _NR
     prog: List[tuple] = [
         (_LD_W_ABS, 0, 0, _OFF_ARCH),
         (_JEQ, 0, deny, _AUDIT_ARCH_X86_64),       # i386 (int 0x80) and any other ABI
         (_LD_W_ABS, 0, 0, _OFF_NR),
         (_JGE, deny, 0, _X32_SYSCALL_BIT),         # x32 ABI
-        (_JEQ, "socket" if allow_tcp else deny, 0, _NR["socket"]),
-        (_JEQ, "socketpair", 0, _NR["socketpair"]),
-        (_JEQ, deny, 0, _NR["io_uring_setup"]),
-        (_JEQ, deny, 0, _NR["io_uring_enter"]),
-        (_JEQ, deny, 0, _NR["io_uring_register"]),
-        (_JEQ, deny, 0, _NR["fork"]),
-        (_JEQ, deny, 0, _NR["vfork"]),
-        (_JEQ, enosys, 0, _NR["clone3"]),          # flags are in memory; glibc falls back to clone
-        (_JEQ, "clone", 0, _NR["clone"]),
+        (_JEQ, "socket" if allow_tcp else deny, 0, n["socket"]),
+        (_JEQ, "socketpair", 0, n["socketpair"]),
+    ]
+    for name in ("listen", "accept", "accept4", "io_uring_setup", "io_uring_enter",
+                 "io_uring_register", "fork", "vfork", "unshare", "setns", "tkill",
+                 "pidfd_open", "pidfd_send_signal", "pidfd_getfd"):
+        prog.append((_JEQ, deny, 0, n[name]))
+    prog += [
+        (_JEQ, enosys, 0, n["clone3"]),            # flags are in memory; glibc falls back to clone
+        (_JEQ, "clone", 0, n["clone"]),
+        (_JEQ, "own_arg0", 0, n["kill"]),
+        (_JEQ, "own_arg0", 0, n["tgkill"]),
+        (_JEQ, "own_arg0", 0, n["rt_sigqueueinfo"]),
+        (_JEQ, "own_arg0", 0, n["rt_tgsigqueueinfo"]),
+        (_JEQ, "fcntl", 0, n["fcntl"]),
+        (_JEQ, "ioctl", 0, n["ioctl"]),
         (_RET, 0, 0, _RET_ALLOW),
         ("clone",),
         (_LD_W_ABS, 0, 0, _OFF_ARG[0]),
+        (_JSET, deny, 0, _CLONE_NEW_MASK),         # no namespaces, even for threads
         (_JSET, allow, deny, _CLONE_THREAD),       # threads only
+        ("own_arg0",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[0]),
+        (_JEQ, allow, deny, self_pid),
+        ("fcntl",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[1]),
+        (_JEQ, deny, 0, _F_SETOWN),
+        (_JEQ, deny, 0, _F_SETOWN_EX),
+        (_JEQ, deny, allow, _F_SETSIG),
+        ("ioctl",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[1]),
+        (_JEQ, deny, 0, _FIOSETOWN),
+        (_JEQ, deny, 0, _SIOCSPGRP),
+        (_JEQ, deny, allow, _TIOCSPGRP),
     ]
     if allow_tcp:
         prog += [
@@ -455,16 +507,17 @@ class _SockFprog(ctypes.Structure):
 
 
 def apply_seccomp(allow_tcp: bool) -> Dict[str, Any]:
-    """Install the network-transport and process-creation filter.
+    """Install the transport, process, namespace and signal filter (see _seccomp_program).
 
     Needs no-new-privileges (set before). Returns {"seccomp": False} where
     unsupported; raises SandboxError if supported but installation fails."""
     if not seccomp_supported():
         return {"seccomp": False}
-    program = _seccomp_program(allow_tcp)
+    program = _seccomp_program(allow_tcp, os.getpid())
     filters = (_SockFilter * len(program))(*[_SockFilter(*ins) for ins in program])
     fprog = _SockFprog(len(program), filters)
     if _libc().syscall(_SYS_SECCOMP, ctypes.c_uint(_SECCOMP_SET_MODE_FILTER),
                        ctypes.c_uint(_SECCOMP_FILTER_FLAG_TSYNC), ctypes.byref(fprog)) != 0:
         raise _err("seccomp(SET_MODE_FILTER)")
-    return {"seccomp": True, "seccomp_tcp": allow_tcp}
+    return {"seccomp": True, "seccomp_tcp": allow_tcp, "signals_self_only": True,
+            "namespaces_denied": True, "listen_denied": True}
