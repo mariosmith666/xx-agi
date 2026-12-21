@@ -310,6 +310,12 @@ class _WriteMeter:
         except FileNotFoundError:   # the worker has exited
             return 0
         except OSError as exc:
+            # Once an exiting process has released its address space, the
+            # kernel makes /proc/<pid>/fd root-owned until it is reaped; its
+            # files are being closed. Any other refusal (for example a
+            # worker that made itself non-dumpable) fails the run.
+            if _WriteMeter._exiting(pid):
+                return 0
             raise WorkerError("crash", f"write limit: cannot read the worker's open files "
                               f"({exc.strerror}); worker killed") from None
         total = 0
@@ -321,6 +327,20 @@ class _WriteMeter:
             if st.st_nlink == 0 and (st.st_mode & 0o170000) == 0o100000:
                 total += st.st_blocks * 512
         return total
+
+    @staticmethod
+    def _exiting(pid: int) -> bool:
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                fields = fh.read().rsplit(")", 1)[1].split()
+        except FileNotFoundError:
+            return True
+        except (OSError, IndexError):
+            return False
+        try:   # fields[0] is the state (field 3), fields[20] the vsize (field 23)
+            return fields[0] in ("Z", "X", "x") or int(fields[20]) == 0
+        except (IndexError, ValueError):
+            return False
 
     def check(self, pid: Optional[int]) -> None:
         """Raise WorkerError when growth exceeds a limit."""

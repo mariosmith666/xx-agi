@@ -25,11 +25,13 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tracemalloc
 import unittest
 import uuid
+from unittest import mock
 
 from helpers import HAS_SANDBOX, SRC, PluginTest
 from test_plugin_security import SecurityTest
@@ -211,6 +213,9 @@ class Plugin(Agent):
             where, mode, count, mib, hold = arg.split()
             base = ctx.temp_dir if where == "temp" else ctx.output_dir
             chunk, fds = b"x" * (1 << 20), []
+            if mode == "undumpable":   # hide /proc/<pid>/fd from a non-root parent, then use unlinked files
+                ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)   # PR_SET_DUMPABLE
+                mode = "unlinked"
             if mode == "hidden":   # open the files, make their directories unreadable, then write
                 sub = os.path.join(base, "hidden", "deeper")
                 os.makedirs(sub)
@@ -218,6 +223,7 @@ class Plugin(Agent):
                        for i in range(int(count))]
                 os.chmod(sub, 0)
                 os.chmod(os.path.dirname(sub), 0)
+                os.chmod(base, 0)   # the temp root itself
             for i in range(int(count)):
                 if mode == "memfd":
                     fds.append(os.memfd_create("m%d" % i))
@@ -429,12 +435,6 @@ class SignalVectorTest(unittest.TestCase):
                     self.assertEqual(res[name], "errno 13", name)
 
 
-def _plugin_temp_dirs():
-    import glob
-    import tempfile
-    return set(glob.glob(os.path.join(tempfile.gettempdir(), "xxagi-plugin-tmp-*")))
-
-
 @needs_sandbox
 class WriteLimitTest(RemediationTest):
     """V5: total disk growth is limited, not only the size of each file."""
@@ -442,11 +442,14 @@ class WriteLimitTest(RemediationTest):
 
     def run_disk(self, spec, caps=("temp_storage",), **approve):
         self.make_probe(caps=caps, timeout=60, **approve)
-        before = _plugin_temp_dirs()
+        # A private temp root: the plugin's temp storage and the worker's
+        # working directory are created here, and must both be gone after.
+        private = self.mkdir("tmproot")
         start = time.monotonic()
-        code, out, err = self.run_probe("disk " + spec)
+        with mock.patch.object(tempfile, "tempdir", private):
+            code, out, err = self.run_probe("disk " + spec)
         elapsed = time.monotonic() - start
-        self.assertEqual(_plugin_temp_dirs() - before, set(), "temp storage left behind")
+        self.assertEqual(os.listdir(private), [], "temp storage or working directory left behind")
         return code, out, err, elapsed
 
     def assert_limited(self, code, out, err, what="bytes written in total"):
@@ -481,6 +484,15 @@ class WriteLimitTest(RemediationTest):
             self.assertIn("write limit exceeded", err)
         else:
             self.assertIn("write limit: cannot measure", err)
+
+    def test_non_dumpable_worker_cannot_hide_open_files(self):
+        code, out, err, elapsed = self.run_disk(f"temp undumpable 5 {self.MIB} 20")
+        self.assertEqual(code, 3, (out, err))
+        self.assertLess(elapsed, 15)
+        if os.geteuid() == 0:
+            self.assertIn("write limit exceeded", err)
+        else:
+            self.assertIn("cannot read the worker's open files", err)
 
     def test_small_writes_unaffected(self):
         code, out, err, _ = self.run_disk("temp files 20 1 0")
