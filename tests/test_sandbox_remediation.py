@@ -226,7 +226,13 @@ class Plugin(Agent):
                 os.chmod(base, 0)   # the temp root itself
             for i in range(int(count)):
                 if mode == "memfd":
-                    fds.append(os.memfd_create("m%d" % i))
+                    # the raw system call (319 on x86_64): some builds lack os.memfd_create
+                    libc = ctypes.CDLL(None, use_errno=True)
+                    libc.syscall.restype = ctypes.c_long
+                    fd = libc.syscall(ctypes.c_long(319), ctypes.c_char_p(b"m"), ctypes.c_long(0))
+                    if fd < 0:
+                        raise OSError(ctypes.get_errno(), "memfd_create")
+                    fds.append(fd)
                 elif mode != "hidden":
                     path = os.path.join(base, "f%05d" % i)
                     fds.append(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
