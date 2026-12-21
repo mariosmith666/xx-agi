@@ -9,6 +9,7 @@ and seccomp**. Read
 
 | Document | Contents |
 |---|---|
+| [docs/STAGE_0_3_2_SECURITY_FINAL_REPORT.md](docs/STAGE_0_3_2_SECURITY_FINAL_REPORT.md) | Stage 0.3.2 closure: five findings of the audit of 85efcf7 (other-process limits and scheduling, unsampled writes after closed pipes, deleted mappings, deep trees); fixes, tests, evidence and what remains open |
 | [docs/STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md](docs/STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md) | Stage 0.3.2: six self-review findings (listen, signals, namespaces, reply memory, total writes, import-path reads); fixes, tests, results and remaining limits |
 | [docs/STAGE_0_3_2_ASSESSMENT.md](docs/STAGE_0_3_2_ASSESSMENT.md) | Stage 0.3.2 assessment: each finding reproduced on the 0.3.1 code, planned changes and compatibility risks |
 | [docs/STAGE_0_3_1_REPORT.md](docs/STAGE_0_3_1_REPORT.md) | Stage 0.3.1: audit findings remediated (read allowlist, UDP/UNIX sockets, root, reply parsing); results and limits |

@@ -363,7 +363,36 @@ _NR = {"ioctl": 16, "accept": 43, "socket": 41, "listen": 50, "socketpair": 53, 
        "fork": 57, "vfork": 58, "kill": 62, "fcntl": 72, "rt_sigqueueinfo": 129, "tkill": 200,
        "tgkill": 234, "unshare": 272, "accept4": 288, "rt_tgsigqueueinfo": 297, "setns": 308,
        "pidfd_send_signal": 424, "io_uring_setup": 425, "io_uring_enter": 426,
-       "io_uring_register": 427, "pidfd_open": 434, "clone3": 435, "pidfd_getfd": 438}
+       "io_uring_register": 427, "pidfd_open": 434, "clone3": 435, "pidfd_getfd": 438,
+       # Stage 0.3.2 closure: calls that act on another process by pid.
+       "ptrace": 101, "setpriority": 141, "sched_setparam": 142, "sched_setscheduler": 144,
+       "sched_setaffinity": 203, "ioprio_set": 251, "migrate_pages": 256, "move_pages": 279,
+       "perf_event_open": 298, "prlimit64": 302, "process_vm_readv": 310,
+       "process_vm_writev": 311, "kcmp": 312, "sched_setattr": 314, "process_madvise": 440,
+       "process_mrelease": 448,
+       # Kernel objects shared by every process of the user (or system), which
+       # Landlock does not mediate: System V IPC, POSIX message queues, keyrings.
+       "shmget": 29, "shmat": 30, "shmctl": 31, "semget": 64, "semop": 65, "semctl": 66,
+       "shmdt": 67, "msgget": 68, "msgsnd": 69, "msgrcv": 70, "msgctl": 71, "semtimedop": 220,
+       "mq_open": 240, "mq_unlink": 241, "mq_timedsend": 242, "mq_timedreceive": 243,
+       "mq_notify": 244, "mq_getsetattr": 245, "add_key": 248, "request_key": 249,
+       "keyctl": 250}
+# Always denied: other-process access (also refused by Landlock's ptrace
+# scoping; denied here too so the rule doesn't depend on it), process
+# creation, io_uring, and the shared IPC and keyring objects.
+_ALWAYS_DENIED = ("listen", "accept", "accept4", "io_uring_setup", "io_uring_enter",
+                  "io_uring_register", "fork", "vfork", "unshare", "setns", "tkill",
+                  "pidfd_open", "pidfd_send_signal", "pidfd_getfd", "ptrace",
+                  "process_vm_readv", "process_vm_writev", "kcmp", "migrate_pages",
+                  "move_pages", "perf_event_open", "process_madvise", "process_mrelease",
+                  "shmget", "shmat", "shmctl", "semget", "semop", "semctl", "shmdt", "msgget",
+                  "msgsnd", "msgrcv", "msgctl", "semtimedop", "mq_open", "mq_unlink",
+                  "mq_timedsend", "mq_timedreceive", "mq_notify", "mq_getsetattr", "add_key",
+                  "request_key", "keyctl")
+# Allowed only when argument 0 (a pid) is 0 (the caller) or the worker's pid.
+_SELF_OR_ZERO_ARG0 = ("prlimit64", "sched_setparam", "sched_setscheduler", "sched_setaffinity",
+                      "sched_setattr")
+_PRIO_PROCESS, _IOPRIO_WHO_PROCESS = 0, 1
 _AF_UNIX, _AF_INET, _AF_INET6 = 1, 2, 10
 _SOCK_STREAM, _SOCK_TYPE_MASK, _IPPROTO_TCP = 1, 0xF, 6
 _CLONE_THREAD = 0x00010000
@@ -412,7 +441,18 @@ def _seccomp_program(allow_tcp: bool, self_pid: int) -> List[Tuple[int, int, int
         is `self_pid` (so pid 0, -1 and process groups are denied); `tkill`
         and the pidfd calls always; SIGIO/SIGURG ownership (`fcntl`
         F_SETOWN, F_SETOWN_EX, F_SETSIG; `ioctl` FIOSETOWN, SIOCSPGRP,
-        TIOCSPGRP).
+        TIOCSPGRP);
+      * changing another process: `prlimit64` and the `sched_set*` calls
+        unless the pid is 0 or `self_pid` (a lowered RLIMIT_CPU makes the
+        kernel kill the target); `setpriority` and `ioprio_set` unless they
+        name one process (PRIO_PROCESS, IOPRIO_WHO_PROCESS) that is 0 or
+        `self_pid`; `ptrace`, `process_vm_*`, `kcmp`, `migrate_pages`,
+        `move_pages`, `perf_event_open`, `process_madvise` and
+        `process_mrelease` always;
+      * objects shared with other processes and not mediated by Landlock:
+        System V IPC, POSIX message queues and the keyring calls.
+    A thread id other than `self_pid` counts as another process: the
+    worker's extra threads can change their own settings only with pid 0.
     Everything else is allowed; Landlock and the capability drop still apply.
     """
     if not 0 < self_pid < 2 ** 31:
@@ -427,10 +467,14 @@ def _seccomp_program(allow_tcp: bool, self_pid: int) -> List[Tuple[int, int, int
         (_JEQ, "socket" if allow_tcp else deny, 0, n["socket"]),
         (_JEQ, "socketpair", 0, n["socketpair"]),
     ]
-    for name in ("listen", "accept", "accept4", "io_uring_setup", "io_uring_enter",
-                 "io_uring_register", "fork", "vfork", "unshare", "setns", "tkill",
-                 "pidfd_open", "pidfd_send_signal", "pidfd_getfd"):
+    for name in _ALWAYS_DENIED:
         prog.append((_JEQ, deny, 0, n[name]))
+    for name in _SELF_OR_ZERO_ARG0:
+        prog.append((_JEQ, "self_or_zero_arg0", 0, n[name]))
+    prog += [
+        (_JEQ, "setpriority", 0, n["setpriority"]),
+        (_JEQ, "ioprio_set", 0, n["ioprio_set"]),
+    ]
     prog += [
         (_JEQ, enosys, 0, n["clone3"]),            # flags are in memory; glibc falls back to clone
         (_JEQ, "clone", 0, n["clone"]),
@@ -447,6 +491,20 @@ def _seccomp_program(allow_tcp: bool, self_pid: int) -> List[Tuple[int, int, int
         (_JSET, allow, deny, _CLONE_THREAD),       # threads only
         ("own_arg0",),
         (_LD_W_ABS, 0, 0, _OFF_ARG[0]),
+        (_JEQ, allow, deny, self_pid),
+        ("setpriority",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[0]),
+        (_JEQ, "self_or_zero_arg1", deny, _PRIO_PROCESS),
+        ("ioprio_set",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[0]),
+        (_JEQ, "self_or_zero_arg1", deny, _IOPRIO_WHO_PROCESS),
+        ("self_or_zero_arg1",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[1]),
+        (_JEQ, allow, 0, 0),
+        (_JEQ, allow, deny, self_pid),
+        ("self_or_zero_arg0",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[0]),
+        (_JEQ, allow, 0, 0),
         (_JEQ, allow, deny, self_pid),
         ("fcntl",),
         (_LD_W_ABS, 0, 0, _OFF_ARG[1]),
@@ -529,4 +587,5 @@ def apply_seccomp(allow_tcp: bool) -> Dict[str, Any]:
                        ctypes.c_uint(_SECCOMP_FILTER_FLAG_TSYNC), ctypes.byref(fprog)) != 0:
         raise _err("seccomp(SET_MODE_FILTER)")
     return {"seccomp": True, "seccomp_tcp": allow_tcp, "signals_self_only": True,
+            "other_processes_unchangeable": True, "shared_ipc_denied": True,
             "namespaces_denied": True, "listen_denied": True}

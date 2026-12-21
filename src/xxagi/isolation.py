@@ -25,6 +25,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat as _stat
 import subprocess
 import sys
 import tempfile
@@ -59,10 +60,12 @@ _WIDE4 = (re.compile(rb"[\xf0-\xf4]"), re.compile(rb"\\u[dD][89abAB]"))
 _WIDE2 = (re.compile(rb"[\xc4-\xef]"), re.compile(rb"\\u(?!00)[0-9A-Fa-f]{4}"))
 # Aggregate write limit (V5), enforced by sampling, not a filesystem quota.
 # The worker's writable directories (temp storage, write_output) are walked
-# while it runs and once after it exits, together with regular files the
-# worker holds open with no name left (unlinked, O_TMPFILE, memfd). Growth
-# over the state at start is limited; the worker is killed when a sample
-# exceeds a limit, so it can overshoot by what it writes between samples.
+# from start until the worker has exited (whether or not its pipes are still
+# open), and once after, together with files the worker holds with no name
+# left: open regular files (unlinked, O_TMPFILE, memfd) and shared mappings
+# of deleted files. Growth over the state at start is limited; the worker is
+# killed when a sample exceeds a limit, so it can overshoot by what it
+# writes between samples.
 MAX_WRITE_BYTES = 256 * 1024 * 1024   # allocated blocks (st_blocks * 512)
 MAX_WRITE_ENTRIES = 10_000            # new directory entries
 MAX_BASELINE_ENTRIES = 20_000         # larger write_output directories are refused
@@ -203,12 +206,27 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
                     err += chunk[:max(room, 0)]
                     dropped += max(len(chunk) - max(room, 0), 0)
         sel.close()
-        try:
-            code = proc.wait(timeout=max(deadline - time.monotonic(), 0.1))
-        except subprocess.TimeoutExpired:
-            _kill(proc)
-            raise WorkerError("timeout", f"worker did not exit within {timeout:g} s; killed",
-                              _diag(err, dropped)) from None
+        # Both pipes are closed, but the worker may still be running (it can
+        # close them itself): keep sampling until it has exited.
+        while True:
+            remaining = deadline - time.monotonic()
+            wait = max(remaining, 0.1) if meter is None else \
+                min(max(remaining, 0.0), max(meter.next_at - time.monotonic(), 0.0))
+            try:
+                code = proc.wait(timeout=max(wait, 0.001))
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if time.monotonic() >= deadline:
+                _kill(proc)
+                raise WorkerError("timeout", f"worker did not exit within {timeout:g} s; killed",
+                                  _diag(err, dropped)) from None
+            if meter is not None and time.monotonic() >= meter.next_at:
+                try:
+                    meter.check(proc.pid)
+                except WorkerError as exc:
+                    _kill(proc)
+                    raise WorkerError(exc.kind, exc.message, _diag(err, dropped)) from None
         diagnostics = _diag(err, dropped)
         if meter is not None:
             try:
@@ -241,25 +259,105 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
             _remove_tree(temp_dir)
 
 
-def _remove_tree(path: str) -> None:
-    """Delete a worker-writable tree, including directories the worker made
-    unreadable (chmod 000). Runs after the worker's process group is dead."""
-    shutil.rmtree(path, ignore_errors=True)
-    if not os.path.lexists(path) or os.path.islink(path):
-        return
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _remove_tree(path: str) -> bool:
+    """Delete a worker-writable tree. Runs after the worker's process group
+    is dead; returns True when nothing is left, and never raises.
+
+    Iterative and descriptor-relative, so neither the depth of the tree
+    (no recursion, no path longer than one name) nor directories the worker
+    made unreadable (chmod 000; each is made 0700 before it is opened) stop
+    it. At most two directory descriptors are open at a time. Symlinks are
+    removed, never followed. An entry that can't be removed (an immutable
+    file, for example) leaves its directories in place, and the walk moves
+    on, so it always ends."""
+    try:
+        return _remove_tree_fd(path)
+    except Exception:   # pragma: no cover - last resort; cleanup must not fail the caller
+        shutil.rmtree(path, ignore_errors=True)
+        return not os.path.lexists(path)
+
+
+def _remove_tree_fd(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    if not _stat.S_ISDIR(st.st_mode):
+        try:
+            os.unlink(path)
+        except OSError:
+            return False
+        return True
     try:
         os.chmod(path, 0o700)
     except OSError:
         pass
-    for top, dirs, _ in os.walk(path):   # top-down: fix each directory before entering it
-        for name in dirs:
-            sub = os.path.join(top, name)
+    try:
+        cur = os.open(path, _DIR_FLAGS)
+    except OSError:
+        return False
+    names: List[str] = []     # path from the root to `cur`, one name per level
+    stuck = set()             # (dev, ino) of directories that could not be emptied
+    try:
+        while True:
+            descend = None
             try:
-                if not os.path.islink(sub):
-                    os.chmod(sub, 0o700)
+                with os.scandir(cur) as it:
+                    entries = list(it)
             except OSError:
-                pass
-    shutil.rmtree(path, ignore_errors=True)
+                entries = None
+            for entry in entries or ():
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if _stat.S_ISDIR(est.st_mode):
+                    if descend is None and (est.st_dev, est.st_ino) not in stuck:
+                        descend = (entry.name, est)
+                    continue
+                try:
+                    os.unlink(entry.name, dir_fd=cur)
+                except OSError:
+                    pass
+            if descend is not None:
+                name, est = descend
+                try:
+                    os.chmod(name, 0o700, dir_fd=cur)   # a directory (checked); fine to follow
+                    child = os.open(name, _DIR_FLAGS, dir_fd=cur)
+                    if os.fstat(child).st_ino != est.st_ino:   # replaced meanwhile
+                        os.close(child)
+                        raise OSError("changed")
+                except OSError:
+                    stuck.add((est.st_dev, est.st_ino))
+                    continue
+                os.close(cur)
+                cur = child
+                names.append(name)
+                continue
+            # `cur` holds no directory to enter: go up and remove it.
+            if not names:
+                os.close(cur)
+                cur = -1
+                try:
+                    os.rmdir(path)
+                except OSError:
+                    return False
+                return True
+            here = os.fstat(cur)
+            parent = os.open("..", _DIR_FLAGS, dir_fd=cur)
+            os.close(cur)
+            cur = parent
+            name = names.pop()
+            try:
+                os.rmdir(name, dir_fd=cur)
+            except OSError:
+                stuck.add((here.st_dev, here.st_ino))
+    finally:
+        if cur >= 0:
+            os.close(cur)
 
 
 class _WriteMeter:
@@ -286,8 +384,8 @@ class _WriteMeter:
             except FileNotFoundError:
                 continue
             except OSError as exc:
-                raise WorkerError("crash", f"write limit: cannot measure {path!r} {when} "
-                                  f"({exc.strerror}); worker killed") from None
+                raise WorkerError("crash", f"write limit: cannot measure {_clip_path(path)} "
+                                  f"{when} ({exc.strerror}); worker killed") from None
             with it:
                 for entry in it:
                     entries += 1
@@ -297,6 +395,10 @@ class _WriteMeter:
                         st = entry.stat(follow_symlinks=False)
                     except FileNotFoundError:
                         continue
+                    except OSError as exc:   # e.g. a path longer than PATH_MAX
+                        raise WorkerError("crash", f"write limit: cannot measure "
+                                          f"{_clip_path(entry.path)} {when} ({exc.strerror}); "
+                                          "worker killed") from None
                     total += st.st_blocks * 512
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
@@ -319,14 +421,62 @@ class _WriteMeter:
             raise WorkerError("crash", f"write limit: cannot read the worker's open files "
                               f"({exc.strerror}); worker killed") from None
         total = 0
+        seen = set()
         for fd in fds:
             try:
                 st = os.stat(f"{fd_dir}/{fd}")
             except OSError:
                 continue
             if st.st_nlink == 0 and (st.st_mode & 0o170000) == 0o100000:
-                total += st.st_blocks * 512
-        return total
+                key = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+                if key not in seen:
+                    seen.add(key)
+                    total += st.st_blocks * 512
+        return total + _WriteMeter._deleted_mappings(pid, seen)
+
+    @staticmethod
+    def _deleted_mappings(pid: int, seen: set) -> int:
+        """Shared mappings of files with no name left that the worker no
+        longer holds open (mmap, close, unlink): their pages can still be
+        written. Counted as the file's allocated size where /proc lets this
+        process stat it (as root), otherwise as the mapped length, which
+        bounds what the worker can still write through the mapping."""
+        try:
+            with open(f"/proc/{pid}/maps", "rb") as fh:
+                lines = fh.read().splitlines()
+        except FileNotFoundError:
+            return 0
+        except OSError as exc:
+            if _WriteMeter._exiting(pid):
+                return 0
+            raise WorkerError("crash", f"write limit: cannot read the worker's memory map "
+                              f"({exc.strerror}); worker killed") from None
+        sizes: Dict[tuple, int] = {}
+        stat_ok: Dict[tuple, int] = {}
+        for line in lines:
+            if not line.endswith(b" (deleted)"):
+                continue
+            parts = line.split(None, 5)
+            if len(parts) < 6 or b"s" not in parts[1] or parts[4] == b"0":
+                continue
+            if parts[5] == b"/dev/zero (deleted)":    # anonymous shared memory
+                continue
+            try:
+                start, end = (int(x, 16) for x in parts[0].split(b"-"))
+                major, minor = (int(x, 16) for x in parts[3].split(b":"))
+                key = (major, minor, int(parts[4]))
+            except ValueError:
+                continue
+            if key in seen:
+                continue
+            sizes[key] = sizes.get(key, 0) + (end - start)
+            if key not in stat_ok:
+                try:
+                    st = os.stat(f"/proc/{pid}/map_files/{parts[0].decode()}")
+                    stat_ok[key] = st.st_blocks * 512
+                except OSError:
+                    stat_ok[key] = -1
+        return sum(stat_ok[k] if stat_ok.get(k, -1) >= 0 else v for k, v in sizes.items())
 
     @staticmethod
     def _exiting(pid: int) -> bool:
@@ -343,7 +493,21 @@ class _WriteMeter:
             return False
 
     def check(self, pid: Optional[int]) -> None:
-        """Raise WorkerError when growth exceeds a limit."""
+        """Raise WorkerError when growth exceeds a limit. `pid` is the
+        running worker; None means it has exited (measure what it left)."""
+        try:
+            self._check(pid)
+        except WorkerError as exc:
+            if pid is None:
+                raise WorkerError(exc.kind, exc.message.replace(
+                    "; worker killed", " (found after the worker exited)")) from None
+            raise
+        except Exception as exc:   # never let a measuring failure pass as a plugin error
+            raise WorkerError("crash", f"write limit: cannot measure ({type(exc).__name__}); "
+                              "worker killed" if pid is not None else
+                              f"write limit: cannot measure ({type(exc).__name__})") from None
+
+    def _check(self, pid: Optional[int]) -> None:
         started = time.monotonic()
         total, entries = self._walk(self.base_entries + MAX_WRITE_ENTRIES, "while running")
         if pid is not None:
@@ -357,6 +521,10 @@ class _WriteMeter:
                               "written in total; worker killed")
         now = time.monotonic()
         self.next_at = now + max(WRITE_SAMPLE_INTERVAL, 2 * (now - started))
+
+
+def _clip_path(path: str) -> str:
+    return repr(path if len(path) <= 200 else path[:80] + "..." + path[-80:])
 
 
 def _diag(err: bytearray, dropped: int) -> str:

@@ -1,0 +1,116 @@
+# Marix XX-AGI Master Programme: progress
+
+A durable record for the programme from Stage 0.3.2 to Stage 0.8. It is
+updated at each milestone, so that another session can resume from it.
+
+Status labels: NOT STARTED, IN PROGRESS, IMPLEMENTED, TESTED, VERIFICATION
+PENDING, BLOCKED, COMPLETE. "Verified" here always means verified by the
+author (Claude), never independently, unless stated otherwise.
+
+## Current position
+
+- **Stage:** 0.3.2 closure. Its security gate passed within the tested
+  scope, as a self-audit (see the final report). Stage 0.4 is next.
+- **Branch:** `stage-0.3.2-security-verification`, from
+  `stage-0.3.2-security-hardening` at `85efcf7`.
+- **Exact next action:** Stage 0.4 integration (orchestration engine, task
+  state machine, agent contracts), on a new branch
+  `stage-0.4-integration` based on this one.
+
+## Stage status
+
+| Stage | Status | Report |
+|---|---|---|
+| 0.3.2 Security verification and closure | TESTED; gate passed within the tested scope; VERIFICATION PENDING (independent review) | [STAGE_0_3_2_SECURITY_FINAL_REPORT.md](STAGE_0_3_2_SECURITY_FINAL_REPORT.md) |
+| 0.4 Integration and architecture | NOT STARTED | — |
+| 0.5 Intelligence foundations | NOT STARTED | — |
+| 0.6 Knowledge and memory | NOT STARTED | — |
+| 0.7 ModelLab | NOT STARTED | — |
+| 0.8 Product platform | NOT STARTED | — |
+
+## Baseline (recorded before any change)
+
+- **Repository:** `mariosmith666/xx-agi`.
+- **Local branch at start:** `stage-0.3.2-security-hardening` @ `85efcf7`.
+  The working tree was clean, with no stash and no untracked files.
+- **Open PRs:**
+  - #2 (0.3);
+  - #3 (0.3.1, based on #2);
+  - #4 (0.3.2 draft, based on #3).
+  None was modified or merged.
+- **Releases:** none.
+- **Code size:** about 4,300 lines in `src/xxagi`, standard library only,
+  no dependencies.
+- **What exists:**
+  - the Operator CLI (`xx agents|plugins|run|pipe`);
+  - built-in agents `researcher` (offline keyword search under `--root`)
+    and `analyst` (number statistics);
+  - sequential piping;
+  - a plugin system with trust records, pinning, quarantine, and an
+    isolated worker (Landlock, seccomp, capability drop, rlimits, a
+    sampled write limit);
+  - the strict JSON layer;
+  - 384 tests;
+  - CI, and a security gate workflow.
+- **What does not exist** (despite the programme's description of earlier
+  work):
+  - Coder, Critic or engineering agents;
+  - request understanding and task decomposition;
+  - an answer-verification subsystem;
+  - an orchestration engine;
+  - memory, model adapters, or a web/API layer.
+
+## Completed
+
+### Stage 0.3.2 closure
+- **Audit of 85efcf7:** F1–F6 found and reproduced (report kept outside
+  the repository).
+- **F1, F3:** seccomp now allows calls that change another process only
+  on PID 0 or self; other-process access is denied. System V IPC, POSIX
+  message queues and keyrings are denied.
+- **F2:** the write meter samples until the worker process exits.
+- **F5:** shared mappings of deleted files are counted.
+- **F4:** iterative, descriptor-relative tree removal; measuring errors
+  are classified as `crash`.
+- **F6:** the after-exit message no longer says "worker killed".
+- **Tests:** `tests/test_sandbox_closure.py` (22 tests).
+  - Security gate: 145/145, 0 skipped, as root and as `nobody`.
+  - Release check: PASS on CPython 3.9–3.13.
+- **Docs:** SECURITY_MODEL, PLUGINS, ARCHITECTURE and README updated;
+  final report written.
+
+## Test results (latest)
+
+| Date | Commit | Run | Result |
+|---|---|---|---|
+| 2026-12-21 | closure (this branch) | `scripts/release_check.sh` with python3.9 to 3.13 | PASS. 384 tests × 3 runs per interpreter, 1 root-only skip each |
+| 2026-12-21 | closure | `security_verify.py run`: root (3.13); `nobody` (3.12, 3.13) | 145/145, 0 skipped |
+
+## Known failures
+
+None.
+
+## Architectural decisions
+
+- **Restrictions by PID in seccomp, not new Landlock rules.** Landlock has
+  no rule for `prlimit` or scheduling, and the filter already embeds the
+  worker's PID.
+- **Deny shared IPC outright.** No plugin use was known, and Landlock
+  doesn't mediate it.
+- **Keep the write limit sampled.** A real quota needs filesystem project
+  quotas or a size-limited mount, which is a deployment decision for the
+  owner.
+
+## Dependency changes
+
+None. The project is still standard library only.
+
+## Open security items
+
+- An independent review is needed for every stage.
+- F5's residual risk (non-root, data written before unlink outside any
+  mapping) needs the owner's decision.
+- Not tested:
+  - architectures other than x86_64;
+  - real kernels with Landlock ABI 4/5;
+  - filesystems other than ext4.
