@@ -1,4 +1,4 @@
-# XX-AGI Security Model (Stage 0.3.1)
+# XX-AGI Security Model (Stage 0.3.2)
 
 This document states what XX-AGI does and does not protect against, and
 which mechanism enforces each protection. It is **not production-ready**.
@@ -14,17 +14,27 @@ kept every capability, and parent memory spent on hostile replies. Details
 and probe evidence are in [STAGE_0_3_1_ASSESSMENT.md](STAGE_0_3_1_ASSESSMENT.md)
 and [STAGE_0_3_1_REPORT.md](STAGE_0_3_1_REPORT.md).
 
+Stage 0.3.2 closed or reduced six findings of a follow-up self-review
+(same author, not independent): `listen()` without `bind()`, signals to
+other processes on Landlock ABI 4–5, namespace creation and entry, reply
+memory amplified by wide characters, no total disk limit, and readable
+files next to code on the import path. Each was reproduced on the 0.3.1
+code before it was changed. Details, evidence and what remains open are in
+[STAGE_0_3_2_ASSESSMENT.md](STAGE_0_3_2_ASSESSMENT.md) and
+[STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md](STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md).
+
 ## 1. What code can do
 
 | Capability | Built-in agents (in-process) | Trusted plugin, Linux x86_64, Landlock ≥ ABI 4 + seccomp (default `required`) | Trusted plugin, `--best-effort` without Landlock or seccomp |
 |---|---|---|---|
-| Read files | Researcher only, under `--root`, regular files ≤ 2 MB | Derived runtime allowlist (stdlib, `lib-dynload`, shared-library directories, xxagi), plugin import path, own files, optional time zone/locale/urandom; `--root` only with `read_root` (§6.2) | Anything the user can read |
-| Write or modify files | No | Only `ctx.temp_dir` (`temp_storage`) and the approved `ctx.output_dir` (`write_output`) | Anything the user can write |
+| Read files | Researcher only, under `--root`, regular files ≤ 2 MB | Derived runtime allowlist (stdlib, `lib-dynload`, shared-library directories, xxagi), own files, `site-packages`/`dist-packages` entries of the import path, optional time zone/locale/urandom; other import-path directories only their packages and module files, plus listing (0.3.2); `--root` only with `read_root` (§6.2) | Anything the user can read |
+| Write or modify files | No | Only `ctx.temp_dir` (`temp_storage`) and the approved `ctx.output_dir` (`write_output`); 64 MiB per file, total growth limited by sampling (§5, 0.3.2) | Anything the user can write; 64 MiB per file, total growth sampled |
 | Create processes, execute programs | No | No: seccomp denies `fork`, `vfork` and non-thread `clone` for every UID; Landlock denies execute on every path. Threads are allowed | `RLIMIT_NPROC=0` (non-root only; also blocks threads) |
-| TCP | No | Connect only to approved ports with `network`; bind always denied | Yes |
+| Create or enter namespaces | No | No: seccomp denies `unshare`, `setns` and `clone` with any `CLONE_NEW*` flag; `clone3` returns `ENOSYS` (0.3.2) | Yes, where the kernel allows unprivileged user namespaces |
+| TCP | No | Connect only to approved ports with `network`; `bind`, `listen`, `accept` and `accept4` always denied (0.3.2: `listen` without `bind` used to auto-bind a port) | Yes |
 | UDP, UNIX sockets (pathname and abstract), raw, packet, netlink, SCTP, MPTCP | No | Denied by seccomp, with or without `network`. Only AF_UNIX *stream* socketpairs can be created | Yes |
 | io_uring, x32 and i386 (`int 0x80`) system calls | n/a | Denied by seccomp | Yes |
-| Signal other processes | No | Denied on Landlock ABI ≥ 6; allowed on ABI 4–5 | Yes |
+| Signal other processes | No | Denied on every Landlock ABI (0.3.2): seccomp allows `kill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` only with the worker's own PID as target, denies `tkill` and the pidfd calls, and denies SIGIO/SIGURG ownership changes. Landlock ABI ≥ 6 scoping applies in addition | Yes |
 | Capabilities (as root) | n/a | All dropped (bounding, ambient, effective, permitted, inheritable) and verified | All dropped on x86_64; kept elsewhere |
 | See environment variables | n/a | Only `PATH`, `LC_ALL`, `HOME`, `TMPDIR` | Same (the environment is replaced in either case) |
 | Affect the CLI process (monkeypatching, stdout, exit status) | n/a (it *is* the CLI) | No: separate process, JSON protocol, re-validated in the parent | No (process separation doesn't depend on Landlock) |
@@ -255,11 +265,13 @@ error document. Exit codes are unchanged.
 | Address space | trust record `memory_mb`, 128–8192 (default 512), `RLIMIT_AS` | `sandbox.apply_rlimits` |
 | Open files | 64 | `RLIMIT_NOFILE` |
 | Core dumps | 0 | `RLIMIT_CORE` |
-| File size | 0 unless `temp_storage` or `write_output` is granted | `RLIMIT_FSIZE` |
+| File size | 64 MiB per file with `temp_storage` or `write_output`, 0 otherwise. This is a per-file limit, not a total | `RLIMIT_FSIZE` |
+| Total writes (0.3.2) | Growth of the writable directories over their state at start, plus regular files the worker holds open with no name (unlinked, `O_TMPFILE`, memfd): ≤ 256 MiB of allocated blocks and ≤ 10,000 new entries. **Sampled, not a quota**: checked every 20 ms (or twice the walk time, if longer) while the worker runs and once after it exits, and the worker is killed when a sample is over. It can write more between samples: up to 343 MiB measured with a fast writer (§6.3). A `write_output` directory with more than 20,000 entries is refused | `isolation._WriteMeter` |
 | New processes | Denied by seccomp for every UID (threads allowed). `RLIMIT_NPROC=0` only where seccomp is unavailable (ignored for root, and blocks threads) | `sandbox._seccomp_program`, `RLIMIT_NPROC` |
 | Raising any hard limit | Impossible: `CAP_SYS_RESOURCE` is dropped with every other capability, also for UID 0 | `sandbox.drop_capabilities` |
 | Request (task + options) | 48 MiB | `worker.MAX_REQUEST_BYTES` |
 | Response | 64 MiB; larger kills the worker (`agent_protocol`) | `isolation.MAX_RESPONSE_BYTES` |
+| Response text (0.3.2) | Bytes × widest possible character width (1, 2 or 4 bytes per character in CPython, estimated from the raw bytes, `\uXXXX` escapes included) ≤ 128 MiB, checked **before** decoding. A structural budget, not a memory ceiling: the parent sets no `RLIMIT_AS`. Measured parse peaks for accepted replies: ≤ 319 MB (§8) | `isolation.MAX_REPLY_TEXT_BYTES` |
 | Values in a response | ≤ 2,065,536 structural characters (`,` `[` `{`) outside strings, and ≤ twice that in strings, counted **before** parsing | `isolation.MAX_REPLY_STRUCTURE` |
 | Diagnostics kept (stdout + stderr of the worker) | 64 KiB; the rest is counted and dropped | `isolation.MAX_DIAGNOSTIC_BYTES` |
 | Manifest | 64 KiB; ≤ 64 plugins | `integrity` |
@@ -295,7 +307,7 @@ The comparison and the probes that motivated it are in
   pickle and shell commands are never used, and the command line is fixed
   (interpreter, flags, bootstrap, import paths), never built from plugin
   data.
-- **Reply validation (parent).** Size cap, UTF-8, strict JSON (duplicate
+- **Reply validation (parent).** Size cap, text budget (0.3.2), UTF-8, strict JSON (duplicate
   keys, `NaN` and oversized integers rejected), exact protocol shape, a reply
   type matching the request, and finally `validate_result()`. A worker
   that exits non-zero, exits without replying, or replies with garbage
@@ -319,7 +331,15 @@ The comparison and the probes that motivated it are in
     standard library and `lib-dynload`), the directory of every shared
     object mapped into the worker (`/proc/self/maps`: libc, the loader,
     libpython, loaded extension modules), and the xxagi package directory.
-    Plus, from the parent: the plugin import path and the plugin's root.
+    Plus, from the parent: the plugin's root and the import path, split by
+    `integrity.import_read_paths` (0.3.2). Full read: zip/egg files on the
+    path, directories named `site-packages` or `dist-packages`, and this
+    interpreter's standard library. Every other directory on the path is
+    *listing-only* (Landlock `READ_DIR`), with full read on its regular
+    packages (subdirectories with an `__init__` module) and module files.
+    Symlinked children, namespace packages and anything else there (`.env`,
+    configuration, data) are not granted. Only the first 4,096 entries of
+    each such directory are examined.
     A required path that is missing, or can't be determined, is a
     `sandbox` error; nothing required is skipped silently.
   - *optional*: `/dev/urandom` (`os.urandom` falls back to it on some
@@ -333,10 +353,15 @@ The comparison and the probes that motivated it are in
   `/usr/bin`, `/usr/share/doc` and `/etc` are unreadable.
 - **Landlock (Linux).**
   - read-only: the allowlist above, and `--root` with `read_root`;
+  - listing only: import-path directories outside `site-packages` (0.3.2);
   - read/write: `ctx.temp_dir`, `ctx.output_dir` (when granted), `/dev/null`;
   - execute: nowhere;
-  - TCP connect: approved ports only; TCP bind: nowhere (ABI ≥ 4);
-  - signals and abstract UNIX sockets: scoped to the worker (ABI ≥ 6).
+  - TCP connect: approved ports only; TCP bind: nowhere (ABI ≥ 4). Landlock
+    has no rule for `listen()`: a socket listening without `bind()` gets a
+    kernel-chosen port that `BIND_TCP` does not see, so seccomp denies
+    `listen` (0.3.2);
+  - signals and abstract UNIX sockets: scoped to the worker (ABI ≥ 6);
+  - `ptrace` of processes outside the worker's domain: denied (all ABIs).
 - **seccomp-BPF (Linux x86_64, 0.3.1).** A filter assembled in
   `sandbox._seccomp_program`, installed with `SECCOMP_FILTER_FLAG_TSYNC`.
   Denied calls fail with `EACCES` (`PermissionError`), except `clone3`,
@@ -349,8 +374,27 @@ The comparison and the probes that motivated it are in
     `sendto()` any pathname socket.
   - `io_uring_setup`/`enter`/`register`: denied, because io_uring can open
     and use sockets without `socket()`.
+  - `listen`, `accept`, `accept4`: denied in every mode (0.3.2). Outgoing
+    connections are unaffected.
   - `fork`, `vfork`, `clone` without `CLONE_THREAD`: denied.
-  - x32 system calls and any non-x86_64 ABI, including `int 0x80`: denied.
+  - Namespaces (0.3.2): `unshare`, `setns`, and `clone` with any
+    `CLONE_NEW*` flag (`NEWNS`, `NEWCGROUP`, `NEWUTS`, `NEWIPC`, `NEWUSER`,
+    `NEWPID`, `NEWNET`), even for threads. `CLONE_NEWTIME` can only be
+    requested through `unshare` or `clone3`, both unavailable.
+  - Signals (0.3.2): `kill`, `tgkill`, `rt_sigqueueinfo` and
+    `rt_tgsigqueueinfo` are allowed only when their first argument (the
+    target PID or thread-group ID, compared as the kernel's 32-bit `pid_t`)
+    is the worker's own PID, which the filter embeds when it is built. That
+    also denies `kill(0)` (own process group), `kill(-1)` and
+    `kill(-pgid)`. `tgkill` can then name only one of the worker's own
+    threads (the kernel checks the thread belongs to the group). `tkill`,
+    `pidfd_open`, `pidfd_send_signal` and `pidfd_getfd` are denied, as are
+    `fcntl` `F_SETOWN`, `F_SETOWN_EX`, `F_SETSIG` and `ioctl` `FIOSETOWN`,
+    `SIOCSPGRP`, `TIOCSPGRP`, which would direct SIGIO/SIGURG at another
+    process. Signals the worker sends to itself (`os.kill(os.getpid())`,
+    `signal.raise_signal`, `pthread_kill`) work.
+  - x32 system calls and any non-x86_64 ABI, including `int 0x80` (and so
+    the i386 `socketcall` multiplexer): denied.
 - **Capabilities (0.3.1).** On Linux x86_64 the worker clears the bounding
   set (UID 0), the ambient set, and the effective, permitted and
   inheritable sets, then reads them back with `capget`. Anything left is a
@@ -360,6 +404,13 @@ The comparison and the probes that motivated it are in
   root-owned files *inside* its Landlock allowlist.
 - **Resource limits** (§5): applied with `setrlimit` in the worker before
   import. Tested on Linux only.
+- **Write meter (parent, 0.3.2).** While the worker runs, the parent walks
+  `ctx.temp_dir` and `ctx.output_dir` (no symlinks followed, bounded by the
+  entry limit) and stats the regular files in `/proc/<pid>/fd` that have
+  no name left. A directory it can't read, or an fd table it can't read
+  from a live worker (for example after `prctl(PR_SET_DUMPABLE, 0)` with a
+  non-root parent), fails the run. After the worker exits, temporary
+  directories are removed even if the plugin made them unreadable.
 
 ### 6.3 What is *not* enforced
 
@@ -376,10 +427,29 @@ The comparison and the probes that motivated it are in
   (aarch64 included), `required` plugins are refused. With `--best-effort`
   they run **without** the transport filter, process filter or capability
   drop: UDP and UNIX sockets are then open, as in 0.3.
-- Everything on the plugin import path is readable, including other
-  installed packages. If your site-packages contains secrets, a plugin can
-  read them. The shared-library directories (for example the whole of
-  `/usr/lib/x86_64-linux-gnu`) are readable too.
+- **Import path (0.3.2):** `site-packages` and `dist-packages` directories
+  stay fully readable, including other installed packages and anything
+  else stored there. In other import-path directories, the names of all
+  entries (recursively) can be listed, and every file inside a regular
+  package directory is readable, not only its modules. The shared-library
+  directories (for example the whole of `/usr/lib/x86_64-linux-gnu`) are
+  readable too.
+- **Total writes are sampled, not a quota.** A worker can exceed the
+  256 MiB limit by what it writes between two samples, and what it wrote
+  to `ctx.output_dir` before being killed stays there (temp storage is
+  deleted). Measured on the test machine (page-cache writes): up to
+  343 MiB before the kill. Deleting pre-existing files in the output
+  directory offsets growth. A file mapped with `mmap` and then closed and
+  unlinked is not seen by the meter; it is bounded by `RLIMIT_AS`.
+  memfd and `O_TMPFILE` files count toward the limit even though they
+  are memory or never get a name.
+- **Signals:** only the four signal-sending calls with a PID argument are
+  filtered by target, and only on Linux x86_64. Signals the kernel itself
+  generates for the worker's own actions (`SIGCHLD` to the parent when it
+  exits, `SIGPIPE` to itself) are unaffected.
+- **Reply memory:** the text budget bounds the decoded text and parsed
+  strings by width, but per-object overhead, the parser's intermediate
+  buffers and other allocations are only measured, not capped.
 - Side channels, timing and CPU contention aren't addressed.
 - On **macOS** (untested) and on Linux without Landlock or seccomp, only
   the protections that could be established apply, and only with
@@ -435,15 +505,19 @@ and XX-AGI itself.
 | Risk | Impact | Status |
 |---|---|---|
 | UDP / UNIX sockets (0.3) | Exfiltration over UDP or local UNIX sockets | **Closed in 0.3.1** on Linux x86_64 (seccomp). Still open with `--best-effort` on other architectures |
-| Whole import path readable | A plugin can read other installed packages' files | Accepted: needed to run Python and plugin dependencies |
+| Whole import path readable | A plugin could read every file in every import-path directory, such as `.env` next to code on `PYTHONPATH` | **Reduced in 0.3.2**: outside `site-packages`/`dist-packages` and the standard library, only packages and module files are readable, the rest only listable. `site-packages` stays readable (dependencies) |
+| `listen()` without `bind()` (0.3.1) | With `network`, a plugin could accept inbound TCP connections on a kernel-chosen port | **Closed in 0.3.2**: `listen`, `accept`, `accept4` denied by seccomp |
+| Namespaces (0.3.1) | A plugin could create user, network and other namespaces (and enter them with `setns`) where the kernel allows it, widening the kernel attack surface | **Closed in 0.3.2**: `unshare`, `setns`, `CLONE_NEW*` denied by seccomp |
+| No total disk limit (0.3.1) | 64 MiB per file only; any number of files | **Reduced in 0.3.2**: 256 MiB / 10,000 entries, sampled; overshoot measured up to 343 MiB |
 | Interpreter prefix readable (0.3) | All of `/usr` readable for a distribution Python | **Closed in 0.3.1**: derived allowlist |
 | Shared-library directories readable | e.g. all of `/usr/lib/x86_64-linux-gnu` | Accepted: extension modules load libraries from there after the sandbox is up |
 | Dependencies not fingerprinted | A changed dependency changes plugin behaviour without invalidating the approval | Accepted; pin dependencies at install |
 | Time-of-check/time-of-use between hashing and the worker's import | Someone who can write the plugin's files during the call could swap code. Requires write access to site-packages, which already defeats the model | Accepted; documented |
 | Root workers (0.3) | Kept every capability; could raise hard limits where `CAP_SYS_RESOURCE` exists, and could fork | **Closed in 0.3.1** on Linux x86_64: capabilities dropped and verified, process creation denied by seccomp. The bypass itself couldn't be reproduced in the test container, which lacks `CAP_SYS_RESOURCE`; the drop is verified with `capget` |
 | `RLIMIT_NPROC` under `--best-effort` without seccomp | Ignored for root; blocks threads for others | Documented |
-| Signal scoping requires ABI ≥ 6 | On kernels 6.7–6.11, a plugin can signal other processes of the same user | Documented; check `xx plugins inspect` |
+| Signals to other processes on Landlock ABI 4–5 (0.3.1) | On kernels 6.7–6.11, a plugin could signal other processes of the same user | **Closed in 0.3.2** on Linux x86_64: seccomp target check, verified with the ruleset forced to ABI 5 against 10 signal vectors. Open with `--best-effort` on other architectures |
 | Parent memory parsing a hostile reply | 0.3: up to 491 MB and 12.5 s (measured from the receive buffer). 0.3.1: every measured hostile 64 MiB reply is rejected before parsing, with a peak of at most 251 MB and 2.1 s (4.1 M strings followed by integers), and 134–201 MB for the others. The floor is about 2 × 64 MiB (received bytes + decoded text) | Reduced; a streaming parser was rejected (much slower for valid replies, or a dependency) |
+| Wide characters in an accepted reply (0.3.1) | One astral character made a 64 MiB reply decode to UCS-4 text: 537 MB peak (8.0×) for a reply 0.3.1 accepted | **Reduced in 0.3.2**: text budget before decoding. That reply is now rejected at 67 MB; accepted replies measured at ≤ 319 MB with `tracemalloc` (a 64 MiB ASCII reply with one `\u4e00` escape; 268 MB for the largest accepted reply with an emoji). Not a strict ceiling |
 | Concurrent CLI invocations | Failure counts in `plugin_state.json` may lose updates. Writes are atomic, so the file stays valid | Documented |
 | Exception messages chosen by the plugin | Clipped and terminal-escaped, but could contain misleading text | Documented |
 | `--best-effort` | No filesystem or network restriction at all | Opt-in per plugin; shown in `inspect` |
