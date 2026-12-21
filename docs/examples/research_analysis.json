@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "request": "Find what the security model says about seccomp and summarize the evidence.",
+  "tasks": [
+    {"id": "find", "agent": "researcher", "input": "seccomp denies",
+     "options": {"limit": 50},
+     "accept": {"ok": true, "data_min_items": {"hits": 3}}},
+    {"id": "summarize", "agent": "analyst", "input_from": "find",
+     "options": {"top": 5},
+     "accept": {"output_nonempty": true, "data_has": ["top_terms"]}}
+  ]
+}
