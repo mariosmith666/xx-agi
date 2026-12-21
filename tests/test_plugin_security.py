@@ -560,13 +560,15 @@ class CapabilityEnforcementTest(SecurityTest):
         self.assertIn("PermissionError", err)
         self.assertIn("Permission denied", err)
 
-    @unittest.skipUnless(landlock_abi() >= 6, "signal scoping needs Landlock ABI >= 6")
+    # Since 0.3.2 this runs on every kernel the sandbox runs on: Landlock
+    # scoping (ABI >= 6) denies with EPERM, the seccomp self-only signal rule
+    # (any ABI) with EACCES. Exit code 3 shows the CLI survived to report it.
     def test_cannot_signal_the_cli_process(self):
         self.make()
         self.approve()
         code, out, err = self.run_probe("signal_parent")
         self.assertEqual(code, 3)
-        self.assertIn("Operation not permitted", err)
+        self.assertIn("PermissionError", err)
 
     def test_network_denied_unless_port_granted(self):
         server = socket.socket()

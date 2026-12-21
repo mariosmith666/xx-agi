@@ -1,4 +1,4 @@
-# XX-AGI Architecture (Stage 0.3.1)
+# XX-AGI Architecture (Stage 0.3.2)
 
 ## Layout
 
@@ -119,9 +119,14 @@ directory is a fresh private directory, `start_new_session=True`, and
 
 The parent's request carries only the plugin import path, the plugin root
 and the granted directories. Since 0.3.1 it no longer sends interpreter
-prefixes or `/usr/lib`. The worker's `enforcement` report includes
-`landlock_abi`, `filesystem`, `network`, `scoped`, `seccomp`,
-`capabilities_dropped`, `read_rules`, `optional_absent` and the `rlimits`.
+prefixes or `/usr/lib`. Since 0.3.2 import-path directories outside
+`site-packages`/`dist-packages` and the standard library are sent as
+listing-only (`sandbox.list`), with their packages and module files in
+`sandbox.read` (`integrity.import_read_paths`). The worker's `enforcement`
+report includes `landlock_abi`, `filesystem`, `network`, `scoped`,
+`seccomp`, `signals_self_only`, `namespaces_denied`, `listen_denied`,
+`signals`, `capabilities_dropped`, `read_rules`, `list_rules`,
+`optional_absent` and the `rlimits`.
 
 **Protocol 1.** UTF-8 JSON, one document each way.
 
@@ -129,7 +134,7 @@ prefixes or `/usr/lib`. The worker's `enforcement` report includes
 request:  {"protocol": 1, "op": "describe"|"run",
            "plugin": {"name", "module", "attr"},
            "limits": {"timeout_seconds", "memory_mb"},
-           "sandbox": {"read": [...], "write": [...], "network_ports": [...]|null, "required": bool},
+           "sandbox": {"read": [...], "list": [...], "write": [...], "network_ports": [...]|null, "required": bool},
            "context": {"root", "temp_dir", "output_dir", "options": {...}},
            "task": "..."}
 reply ok: {"protocol": 1, "ok": true, "enforcement": {...},
@@ -141,7 +146,11 @@ reply err:{"protocol": 1, "ok": false, "enforcement": {...},
 ```
 
 The parent rejects replies over 64 MiB (and kills the worker as soon as the
-limit is crossed). It decodes the receive buffer directly and frees it,
+limit is crossed). Since 0.3.2 it also rejects, before decoding, a reply
+whose length times its widest possible character width exceeds 128 MiB
+(`isolation.text_width`, `MAX_REPLY_TEXT_BYTES`). While the worker runs it
+samples the total size of the writable directories (`isolation._WriteMeter`,
+see SECURITY_MODEL.md §5). It decodes the receive buffer directly and frees it,
 without copying it (`isolation._decode_and_parse`, since 0.3.1). Before
 parsing, `isolation.structure_count` counts `,` `[` `{` outside string
 literals in linear time, and rejects more than
@@ -314,6 +323,17 @@ configuration error, `3` agent failure or OS error, `130` interrupted,
 | Drop and verify all capabilities; process creation denied by seccomp; `RLIMIT_NPROC` only as a fallback | 3: UID 0 workers kept every capability, could fork, and could raise hard limits where `CAP_SYS_RESOURCE` exists. `RLIMIT_NPROC=0` also blocked threads for non-root users |
 | Pre-parse value budget; no `bytes()` copy; buffer freed before parsing | 4: up to 491 MB and 12.5 s in the parent for a hostile 64 MiB reply |
 | `required` enforcement also needs seccomp and the capability drop | Fail closed where the new layers can't be set up |
+
+### Stage 0.3.2
+
+| Change | Reason (self-review finding) |
+|---|---|
+| seccomp denies `listen`, `accept`, `accept4` | V1: `listen()` without `bind()` auto-bound a port Landlock didn't see; inbound connections reached the plugin |
+| seccomp target check on `kill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo` (own PID only); `tkill`, pidfd calls, `F_SETOWN`/`F_SETOWN_EX`/`F_SETSIG`, `FIOSETOWN`/`SIOCSPGRP`/`TIOCSPGRP` denied; `required` needs `signals` | V2: on Landlock ABI 4–5 nothing restricted signals to other processes |
+| seccomp denies `unshare`, `setns`, `clone` with `CLONE_NEW*` | V3: user and network namespaces could be created |
+| Text budget before decoding (`isolation.text_width`) | V4: 537 MB parent peak for an accepted 64 MiB reply |
+| Sampled total write limit (`isolation._WriteMeter`); cleanup removes trees the plugin made unreadable | V5: only a per-file limit |
+| Listing-only import-path directories (`integrity.import_read_paths`, `sandbox.list`) | V6: `.env` next to code on `PYTHONPATH` was readable |
 
 The CLI commands (`agents`, `run`, `pipe`), sequential piping, text and JSON
 modes, stdin support and project layout are unchanged. `plugins` gained

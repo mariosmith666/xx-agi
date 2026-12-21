@@ -1,7 +1,7 @@
 # xx-agi
 Specialized multi-agent architecture and implementation for advanced AI systems (XX-AGI). Includes Operator CLI, Researcher, Analyst, and related components.
 
-**Status: Stage 0.3.1 (plugin isolation, audit remediation). Experimental, not production-ready.**
+**Status: Stage 0.3.2 (plugin isolation, security remediation). Experimental, not production-ready.**
 Plugins run in a separate worker process. Their file, network and process
 access is kernel-restricted **only on Linux x86_64 with Landlock (kernel ≥ 6.7)
 and seccomp**. Read
@@ -9,6 +9,8 @@ and seccomp**. Read
 
 | Document | Contents |
 |---|---|
+| [docs/STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md](docs/STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md) | Stage 0.3.2: six self-review findings (listen, signals, namespaces, reply memory, total writes, import-path reads); fixes, tests, results and remaining limits |
+| [docs/STAGE_0_3_2_ASSESSMENT.md](docs/STAGE_0_3_2_ASSESSMENT.md) | Stage 0.3.2 assessment: each finding reproduced on the 0.3.1 code, planned changes and compatibility risks |
 | [docs/STAGE_0_3_1_REPORT.md](docs/STAGE_0_3_1_REPORT.md) | Stage 0.3.1: audit findings remediated (read allowlist, UDP/UNIX sockets, root, reply parsing); results and limits |
 | [docs/STAGE_0_3_1_ASSESSMENT.md](docs/STAGE_0_3_1_ASSESSMENT.md) | Stage 0.3.1 assessment: each audit finding reproduced, options and choices |
 | [docs/STAGE_0_3_REPORT.md](docs/STAGE_0_3_REPORT.md) | Stage 0.3: plugin trust, capabilities, worker isolation; results, limits, risks |

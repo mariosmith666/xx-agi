@@ -1,4 +1,4 @@
-# Writing, Installing and Approving Plugins (Stage 0.3.1)
+# Writing, Installing and Approving Plugins (Stage 0.3.2)
 
 This guide is for plugin authors and for people who install plugins. The
 threat model, and what is and isn't enforced, are in
@@ -106,26 +106,49 @@ granted.
 | Capability | What it allows | Enforced by (with Landlock) |
 |---|---|---|
 | `read_root` | Read files under the resolved `--root`, passed as `ctx.root` | Landlock read rule on that directory |
-| `temp_storage` | Read and write a private temporary directory, `ctx.temp_dir`, deleted after each call | Landlock read/write rule on that directory |
-| `write_output` | Create and write files under one directory chosen by the approver, `ctx.output_dir` | Landlock read/write rule on that directory |
-| `network` | Outgoing **TCP** connections (IPv4/IPv6) to approved ports only | Landlock TCP connect rules (ABI 4 or newer) for ports; seccomp allows only TCP sockets. UDP, UNIX, raw and other sockets stay denied |
+| `temp_storage` | Read and write a private temporary directory, `ctx.temp_dir`, deleted after each call | Landlock read/write rule on that directory; 64 MiB per file; total limit below |
+| `write_output` | Create and write files under one directory chosen by the approver, `ctx.output_dir` | Landlock read/write rule on that directory; 64 MiB per file; total limit below |
+| `network` | Outgoing **TCP** connections (IPv4/IPv6) to approved ports only | Landlock TCP connect rules (ABI 4 or newer) for ports; seccomp allows only TCP sockets and denies `listen`/`accept`. UDP, UNIX, raw and other sockets stay denied |
+
+**Writes, in total (since 0.3.2).** Across `ctx.temp_dir` and the growth
+of `ctx.output_dir` during one call, a plugin may add at most 256 MiB of
+disk blocks and 10,000 files or directories. Files it keeps open after
+deleting them, and memfd files, count too. The CLI checks by sampling
+every 20 ms and once after the call, and kills the worker (`agent_crash`,
+"write limit exceeded") when a sample is over the limit. This is not a
+filesystem quota: a fast writer can get past the limit before it is
+noticed (up to 343 MiB was measured), and what it wrote to `output_dir`
+stays. An output directory that already holds more than 20,000 entries is
+refused.
 
 With no capabilities, a plugin can compute on its input and return a
 result. It can read only what its interpreter needs to run: the standard
 library, `lib-dynload`, the shared-library directories its process has
-mapped (for example `/usr/lib/x86_64-linux-gnu`), the plugin import path and
-its own files, plus time zone data, locale data, `/dev/urandom` and the
-loader cache if present. It can't read the interpreter binary, the rest of
+mapped (for example `/usr/lib/x86_64-linux-gnu`), its own files,
+`site-packages` and `dist-packages` directories on the import path, plus
+time zone data, locale data, `/dev/urandom` and the loader cache if
+present. In any other directory on the import path (for example one added
+with `PYTHONPATH`), it can list names and import packages and modules, but
+it can't read other files there, such as `.env` or configuration files
+(since 0.3.2). It can't read the interpreter binary, the rest of
 the installation prefix (`bin/`, `include/`, `share/`), `/usr/bin` or
 `/etc`. It can't create any socket except connected AF_UNIX stream pairs
 (`socket.socketpair()`).
 
 There is no capability for running programs, creating processes,
-binding or listening on ports, UDP, or UNIX sockets:
+binding or listening on ports, accepting connections, UDP, UNIX sockets,
+namespaces or signalling other processes:
 - Execution of files is denied everywhere, including `/usr/bin`.
 - `fork`, `subprocess` and `multiprocessing` with processes are denied.
   Threads work.
-- TCP bind is always denied.
+- TCP `bind`, `listen` and `accept` are always denied, so a plugin can't
+  run a server, not even on a port the kernel picks (since 0.3.2).
+- `unshare`, `setns` and namespace flags to `clone` are denied (since 0.3.2).
+- Signals can be sent only to the worker itself (`os.kill(os.getpid(), …)`,
+  `signal.raise_signal`, `signal.pthread_kill`). `os.kill` of any other
+  PID, of a process group (`0`, negative PIDs), pidfd signalling and
+  `F_SETOWN`/`FIOSETOWN` (SIGIO to another process) raise `PermissionError`
+  (since 0.3.2; before, only on Landlock ABI ≥ 6).
 - With `network`, **hostnames can't be resolved**: DNS uses UDP, and
   `/etc/resolv.conf` isn't readable. Connect to IP addresses.
 
@@ -292,7 +315,9 @@ validated strictly:
 | Result breaks the contract, in the worker or in the parent's re-check | exit 3 | `agent_contract` | yes |
 | Exceeds `--timeout` (wall or CPU) | worker killed, exit 3 | `agent_timeout` | yes |
 | Worker dies (signal, `os._exit`, memory/file-size limit) | exit 3 | `agent_crash` | yes |
-| Malformed, oversized (>64 MiB) or missing reply | exit 3 | `agent_protocol` | yes |
+| Malformed, oversized (>64 MiB, or >128 MiB as text: see SECURITY_MODEL.md §5) or missing reply | exit 3 | `agent_protocol` | yes |
+| Writes more than the total limit (§1.4); or makes its temp directory unreadable or itself non-dumpable so the CLI can't measure, when the CLI isn't root | worker killed, exit 3 | `agent_crash` | yes |
+| `write_output` directory holds more than 20,000 entries | exit 3 | `agent_unavailable` | no |
 | Sandbox required but unavailable on this machine (the message names what is missing: Landlock rules, seccomp, capability drop), or a required path is missing | exit 3 | `agent_sandbox` | no (not the plugin's fault) |
 | Run as root, and a path the worker needs (interpreter, import path, plugin, `--root`, output directory) is reachable only through root's permission override: `required path '…' unavailable: Permission denied` | exit 3 | `agent_sandbox` | no |
 | The plugin tries something denied (opening a file, creating a socket or a process) | the call raises `PermissionError` in the plugin; uncaught → exit 3 | `agent_exception` | yes |
@@ -340,3 +365,18 @@ These can break plugins that worked under 0.3:
 
 Existing approvals stay valid. The fingerprint, the trust file format and
 the manifest are unchanged.
+
+## 7. Changes in Stage 0.3.2
+
+These can break plugins that worked under 0.3.1:
+
+| 0.3.1 | 0.3.2 | What to do |
+|---|---|---|
+| Every file in every import-path directory was readable | Outside `site-packages`/`dist-packages`, only packages (with `__init__`) and module files; namespace packages and symlinked modules there can't be imported; other files can't be read | Install dependencies (into a virtual environment's `site-packages`), or make them regular packages; read data through `--root` or ship it inside the plugin package |
+| `listen()` and `accept()` worked with `network` (and `listen()` without `bind()` opened a port) | Denied | Plugins can be clients only |
+| Signals to other processes were allowed on Landlock ABI 4–5 | Denied on every ABI; signals to the worker itself still work | Nothing, unless the plugin signalled other processes |
+| `unshare` and `setns` were allowed (user namespaces) | Denied | Nothing for ordinary plugins |
+| Only 64 MiB per file | Also 256 MiB and 10,000 new entries in total per call | Write less, or stream results through the reply |
+| Replies up to 64 MiB of any text | Also ≤ 128 MiB as text: a reply containing an astral character (emoji) can be at most 32 MiB, one containing other non-Latin-1 text at most 64 MiB | Keep large results in `output_dir` |
+| Any `write_output` directory | At most 20,000 existing entries | Approve a smaller or dedicated output directory |
+| `required` needed signal scoping only for one test | `required` also needs signal restriction (seccomp or Landlock ABI ≥ 6), present wherever the seccomp filter is | Nothing on Linux x86_64 |

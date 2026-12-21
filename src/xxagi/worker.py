@@ -14,8 +14,8 @@ the parent validates every response from scratch.
 Request:  {"protocol": 1, "op": "describe" | "run",
            "plugin": {"name", "module", "attr"},
            "limits": {"timeout_seconds", "memory_mb"},
-           "sandbox": {"read": [...], "write": [...], "network_ports": [...] | null,
-                       "required": bool},
+           "sandbox": {"read": [...], "list": [...] (listing only; optional),
+                       "write": [...], "network_ports": [...] | null, "required": bool},
            "context": {"root", "temp_dir", "output_dir", "options": {...}},
            "task": str}
 Response: {"protocol": 1, "ok": true, "enforcement": {...},
@@ -149,8 +149,12 @@ def main() -> None:
             enforcement.update(sandbox.drop_capabilities())
             sandbox.set_no_new_privs()
             enforcement.update(sandbox.apply_landlock(sorted(set(box["read"]) | set(runtime)),
-                                                      box["write"], box["network_ports"], optional))
+                                                      box["write"], box["network_ports"], optional,
+                                                      list_paths=box.get("list", [])))
             enforcement.update(sandbox.apply_seccomp(box["network_ports"] is not None))
+            # Signals to other processes: Landlock scoping (ABI >= 6) or the
+            # seccomp self-only rule. Either one is enough; both are used where present.
+            enforcement["signals"] = bool(enforcement.get("scoped") or enforcement.get("signals_self_only"))
         except Exception as exc:  # incl. SandboxError: never run a half-built sandbox
             response = {"protocol": PROTOCOL, "ok": False, "enforcement": enforcement,
                         "error": {"kind": "sandbox", "message": f"{type(exc).__name__}: {exc}"}}
@@ -159,6 +163,7 @@ def main() -> None:
                 ("filesystem", "Landlock filesystem rules"),
                 ("network", "Landlock TCP rules (ABI >= 4, Linux >= 6.7)"),
                 ("seccomp", "seccomp transport and process filter (Linux x86_64)"),
+                ("signals", "signal restriction (Landlock ABI >= 6 scoping or the seccomp filter)"),
                 ("capabilities_dropped", "capability drop (Linux x86_64)")) if not enforcement.get(key)]
             if missing:
                 response = {"protocol": PROTOCOL, "ok": False, "enforcement": enforcement,

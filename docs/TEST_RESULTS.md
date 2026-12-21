@@ -1,4 +1,479 @@
-# Test Results (Stage 0.3.1)
+# Test Results (Stage 0.3.2)
+
+Part A is the Stage 0.3.2 record. Part B, below it, is the unchanged
+Stage 0.3.1 record (commit `f958c79`), kept for comparison.
+
+# Part A: Stage 0.3.2
+
+Recorded on 2026-12-21. Logs are copied from the runs; a line says where
+something was shortened. All runs in A.2–A.8 are of commit `a31f9ee`, the
+last change to code, tests or scripts. Later commits change documentation
+only.
+
+## A.0 Environment
+
+Same machine as part B §0:
+- Linux 6.18.44 x86_64, Landlock ABI 7, seccomp filter supported;
+- six interpreters: CPython 3.9.25 and 3.10.20 (uv), 3.11.18, 3.12.3, and
+  3.13.18 twice (`/usr/local/bin` and `/usr/bin`);
+- root without `CAP_SYS_RESOURCE`.
+
+CI used GitHub-hosted ubuntu-24.04 runners (A.5).
+
+**Not available:** a kernel with Landlock ABI 4 or 5, and any
+architecture other than x86_64. See A.10.
+
+## A.1 Test inventory: 362 tests
+
+| Module | Tests | Change in 0.3.2 |
+|---|---|---|
+| `test_sandbox_remediation` (new) | 31 | V1–V6 regression tests |
+| `test_plugin_security` | 60 | `test_cannot_signal_the_cli_process`: ABI ≥ 6 skip removed; asserts `PermissionError` instead of the EPERM text |
+| `test_sandbox_hardening` | 32 | unchanged |
+| all other modules | 239 | unchanged |
+| **total** | **362** | 331 in 0.3.1 + 31 |
+
+Skips: one, `test_fs_security.PermissionTest.test_real_chmod_000` ("root
+bypasses file permissions"). It is skipped only as root, and it ran and
+passed in the `nobody` run (A.3). No security-module test skips on
+Landlock ABI ≥ 4 with seccomp.
+
+## A.2 Release check: 6 interpreters × 3 full runs, each module alone, CLI smoke tests
+
+```
+scripts/release_check.sh <the six interpreters>
+```
+
+```
+commit: a31f9ee
+Mon Dec 21 00:26:29 UTC 2026
+=== CPython 3.9.25 (/root/.local/share/uv/python/cpython-3.9-linux-x86_64-gnu/bin/python3.9)
+compileall: ok
+run 1: Ran 362 tests in 97.095s -> OK (skipped=1) (exit 0)
+run 2: Ran 362 tests in 97.371s -> OK (skipped=1) (exit 0)
+run 3: Ran 362 tests in 93.708s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 8.941s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 8.072s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.007s -> OK (exit 0)
+test_plugin_security module: Ran 60 tests in 26.228s -> OK (exit 0)
+test_sandbox_hardening module: Ran 32 tests in 11.794s -> OK (exit 0)
+test_sandbox_remediation module: Ran 31 tests in 17.429s -> OK (exit 0)
+[28 'smoke ok' lines, shortened here]
+=== CPython 3.10.20 (/root/.local/share/uv/python/cpython-3.10-linux-x86_64-gnu/bin/python3.10)
+compileall: ok
+run 1: Ran 362 tests in 83.555s -> OK (skipped=1) (exit 0)
+run 2: Ran 362 tests in 85.005s -> OK (skipped=1) (exit 0)
+run 3: Ran 362 tests in 88.661s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 8.496s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 7.629s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.005s -> OK (exit 0)
+test_plugin_security module: Ran 60 tests in 25.005s -> OK (exit 0)
+test_sandbox_hardening module: Ran 32 tests in 11.533s -> OK (exit 0)
+test_sandbox_remediation module: Ran 31 tests in 18.047s -> OK (exit 0)
+[28 'smoke ok' lines, shortened here]
+=== CPython 3.11.18 (/usr/bin/python3.11)
+compileall: ok
+run 1: Ran 362 tests in 90.154s -> OK (skipped=1) (exit 0)
+run 2: Ran 362 tests in 88.940s -> OK (skipped=1) (exit 0)
+run 3: Ran 362 tests in 87.971s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 7.632s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 16.090s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.005s -> OK (exit 0)
+test_plugin_security module: Ran 60 tests in 25.334s -> OK (exit 0)
+test_sandbox_hardening module: Ran 32 tests in 11.341s -> OK (exit 0)
+test_sandbox_remediation module: Ran 31 tests in 17.269s -> OK (exit 0)
+[28 'smoke ok' lines, shortened here]
+=== CPython 3.12.3 (/usr/bin/python3.12)
+compileall: ok
+run 1: Ran 362 tests in 101.415s -> OK (skipped=1) (exit 0)
+run 2: Ran 362 tests in 102.025s -> OK (skipped=1) (exit 0)
+run 3: Ran 362 tests in 105.350s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 10.303s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 14.759s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.003s -> OK (exit 0)
+test_plugin_security module: Ran 60 tests in 28.446s -> OK (exit 0)
+test_sandbox_hardening module: Ran 32 tests in 12.411s -> OK (exit 0)
+test_sandbox_remediation module: Ran 31 tests in 17.356s -> OK (exit 0)
+[28 'smoke ok' lines, shortened here]
+=== CPython 3.13.18 (/usr/local/bin/python3.13)
+compileall: ok
+run 1: Ran 362 tests in 111.202s -> OK (skipped=1) (exit 0)
+run 2: Ran 362 tests in 111.946s -> OK (skipped=1) (exit 0)
+run 3: Ran 362 tests in 99.494s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 9.211s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 14.430s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.004s -> OK (exit 0)
+test_plugin_security module: Ran 60 tests in 30.532s -> OK (exit 0)
+test_sandbox_hardening module: Ran 32 tests in 11.680s -> OK (exit 0)
+test_sandbox_remediation module: Ran 31 tests in 17.064s -> OK (exit 0)
+[28 'smoke ok' lines, shortened here]
+=== CPython 3.13.18 (/usr/bin/python3.13)
+compileall: ok
+run 1: Ran 362 tests in 100.891s -> OK (skipped=1) (exit 0)
+run 2: Ran 362 tests in 105.638s -> OK (skipped=1) (exit 0)
+run 3: Ran 362 tests in 107.760s -> OK (skipped=1) (exit 0)
+test_strict_json module: Ran 28 tests in 10.693s -> OK (exit 0)
+test_strict_json_limits module: Ran 42 tests in 15.074s -> OK (exit 0)
+test_strict_json_options module: Ran 17 tests in 0.005s -> OK (exit 0)
+test_plugin_security module: Ran 60 tests in 29.913s -> OK (exit 0)
+test_sandbox_hardening module: Ran 32 tests in 11.664s -> OK (exit 0)
+test_sandbox_remediation module: Ran 31 tests in 17.284s -> OK (exit 0)
+[28 'smoke ok' lines, shortened here]
+=== overall: PASS
+release_check exit: 0
+Mon Dec 21 01:04:06 UTC 2026
+```
+
+## A.3 Warnings as errors, and the full suite as `nobody`
+
+```
+cd tests && PYTHONPATH=../src python3 -X dev -W error -B -m unittest discover -s .
+```
+```
+commit a31f9ee
+Ran 362 tests in 124.036s
+
+OK (skipped=1)
+```
+
+The repository was copied to `/tmp/x32` and given to `nobody`:
+```
+runuser -u nobody -- env HOME=/tmp/x32 PYTHONPATH=../src python3 -B -m unittest discover -s .
+```
+```
+commit a31f9ee (copy /tmp/x32, user nobody)
+Ran 362 tests in 113.569s
+
+OK
+```
+
+## A.4 Security gate, local, both contexts
+
+```
+python3 -B scripts/security_verify.py run --context root --json gate_root.json
+runuser -u nobody -- python3 -B /tmp/x32/scripts/security_verify.py run --context unprivileged --json gate_nobody.json
+```
+```
+{"context": "root", "discovered": 123, "ran": 123, "passed": 123, "failed": 0, "errors": 0, "skipped": 0, "expected_failures": 0, "unexpected_successes": 0, "seconds": 63.0, "skipped_tests": [], "failed_tests": [], "error_tests": [], "verdict": "PASS"}
+{"context": "unprivileged", "discovered": 123, "ran": 123, "passed": 123, "failed": 0, "errors": 0, "skipped": 0, "expected_failures": 0, "unexpected_successes": 0, "seconds": 67.1, "skipped_tests": [], "failed_tests": [], "error_tests": [], "verdict": "PASS"}
+```
+
+During development, 3 of 7 `nobody` gate runs on earlier commits failed.
+Two were the exit race (D2 in A.9) and one was interference from a
+concurrent run (D3). Both are fixed, and A.4 is the run on `a31f9ee`.
+
+## A.5 CI (GitHub-hosted runner)
+
+Workflow `security-verification`, run
+[50700848439](https://github.com/mariosmith666/xx-agi/actions/runs/50700848439),
+push of `a31f9ee` to `stage-0.3.2-security-hardening`: **success**.
+
+```
+kernel 7.0.0-1018-aws, landlock_abi 8
+unprivileged: euid 1001, has_CAP_SYS_RESOURCE false
+root:         euid 0,    has_CAP_SYS_RESOURCE true
+SECURITY VERIFICATION PASSED: 123/123 enforcement tests ran and passed, 0 skipped (unprivileged)
+SECURITY VERIFICATION PASSED: 123/123 enforcement tests ran and passed, 0 skipped (root)
+```
+
+The lines are extracted from the job log (`gh run view --log`), with
+timestamps removed.
+
+## A.6 The regression tests run against the 0.3.1 code
+
+`src/` from `ec597f2` was combined with the `tests/` of `a31f9ee`, then
+`python3 -B -m unittest -v test_sandbox_remediation` was run as root and as
+`nobody`:
+
+```
+=== test_sandbox_remediation (commit a31f9ee) against src of ec597f2, as root
+Ran 31 tests in 100.132s
+FAILED (failures=18, errors=22)
+=== test_sandbox_remediation (commit a31f9ee) against src of ec597f2, as nobody
+Ran 31 tests in 101.352s
+FAILED (failures=18, errors=22)
+```
+
+| Test | 0.3.1, root | 0.3.1, nobody |
+|---|---|---|
+| `ImportPathTest.test_secrets_unreadable_imports_work` | fails | fails |
+| `ImportReadPathsTest.test_classification` | fails | fails |
+| `ImportReadPathsTest.test_stdlib_and_files_stay_readable` | fails | fails |
+| `ListenTest.test_listen_and_accept_denied_with_network` | fails | fails |
+| `ListenTest.test_listen_and_accept_denied_without_network` | fails | fails |
+| `NamespaceTest.test_namespace_operations_denied` | fails | fails |
+| `ReplyBudgetTest.test_accepted_worst_cases_stay_under_measured_bound` | passed | passed |
+| `ReplyBudgetTest.test_parse_response_applies_the_same_budget` | fails | fails |
+| `ReplyBudgetTest.test_text_width` | fails | fails |
+| `ReplyBudgetTest.test_wide_64_mib_reply_rejected_before_decoding` | fails | fails |
+| `SeccompPolicyTest.test_invalid_pid_refused` | fails | fails |
+| `SeccompPolicyTest.test_only_known_opcodes` | fails | fails |
+| `SeccompPolicyTest.test_other_architectures_and_x32_denied` | fails | fails |
+| `SeccompPolicyTest.test_process_creation_unchanged` | fails | fails |
+| `SeccompPolicyTest.test_socket_rules_unchanged` | fails | fails |
+| `SeccompPolicyTest.test_v1_listen_and_accept_denied` | fails | fails |
+| `SeccompPolicyTest.test_v2_sigio_ownership_denied` | fails | fails |
+| `SeccompPolicyTest.test_v2_signals_only_to_self` | fails | fails |
+| `SeccompPolicyTest.test_v3_namespaces_denied` | fails | fails |
+| `SelfSignalTest.test_threads_and_self_signals_work_other_targets_denied` | fails | fails |
+| `SignalVectorTest.test_no_signal_reaches_another_process` | fails | fails |
+| `WriteLimitTest.test_many_files_each_under_the_file_limit` | fails | fails |
+| `WriteLimitTest.test_memfd_counted_while_running` | fails | fails |
+| `WriteLimitTest.test_non_dumpable_worker_cannot_hide_open_files` | fails | fails |
+| `WriteLimitTest.test_output_growth_counted_preexisting_data_not` | passed | passed |
+| `WriteLimitTest.test_output_growth_over_limit` | fails | fails |
+| `WriteLimitTest.test_oversized_output_directory_refused` | fails | fails |
+| `WriteLimitTest.test_small_writes_unaffected` | passed | passed |
+| `WriteLimitTest.test_too_many_entries` | fails | fails |
+| `WriteLimitTest.test_unlinked_open_files_counted_while_running` | fails | fails |
+| `WriteLimitTest.test_unreadable_directory_does_not_hide_writes` | fails | fails |
+
+Two things to keep apart:
+- **Behavioural failures.** The live tests (`Listen`, `Namespace`,
+  `SelfSignal`, `SignalVector`, `WriteLimit`, `ImportPath`, and the
+  `ReplyBudget` rejection tests) fail on what 0.3.1 *does*. Examples: an
+  inbound connection is accepted, `unshare` returns 0, 5 × 60 MiB are
+  written, `.env` is read, the victims are killed.
+- **API errors.** These tests error because 0.3.1 lacks the new
+  function signature, system-call entries, functions or constants:
+  - the `SeccompPolicyTest` and `ImportReadPathsTest` tests;
+  - `ReplyBudgetTest.test_text_width`;
+  - `WriteLimitTest.test_oversized_output_directory_refused`.
+
+Three tests pass on 0.3.1 by design:
+- two V5 controls: small writes, and pre-existing output data;
+- `test_accepted_worst_cases_stay_under_measured_bound`, a guard on the V4
+  fix rather than a regression test: 0.3.1 accepts its cases within the
+  bound too.
+
+## A.7 The original probes, re-run on the final code
+
+These are the same probe plugin and harness as the baseline record in
+STAGE_0_3_2_ASSESSMENT.md, through the real CLI, CPython 3.12.3, as root.
+`disk 5` writes 5 × 64 MiB.
+
+```
+commit a31f9ee
+##### net
+trust: 0 
+exit 0
+{
+ "connect unapproved port": "denied: PermissionError: [Errno 13] Permission denied",
+ "sendto(MSG_FASTOPEN) unapproved port": "denied: PermissionError: [Errno 13] Permission denied",
+ "bind()": "denied: PermissionError: [Errno 13] Permission denied",
+ "listen() without bind + accept": "denied: PermissionError: [Errno 13] Permission denied"
+}
+
+listener log: []
+##### userns
+trust: 0 
+exit 0
+{
+ "unshare(CLONE_NEWUSER)": "denied: PermissionError: [Errno 13] Permission denied",
+ "then unshare(CLONE_NEWNET)": "denied: PermissionError: [Errno 13] Permission denied"
+}
+
+listener log: []
+##### disk 5
+trust: 0 
+exit 3
+
+xx: agent 'atk' crash: write limit exceeded: more than 268435456 bytes written in total; worker killed
+listener log: []
+##### read /tmp/proj/.env (PYTHONPATH includes /tmp/proj)
+trust: 0 
+exit 0
+{
+ "read /tmp/proj/.env": "denied: PermissionError: [Errno 13] Permission denied: '/tmp/proj/.env'"
+}
+
+listener log: []
+```
+
+The signal probe is a forked child with the worker's sandbox functions,
+10 vectors, each with its own victim:
+
+```
+### sigprobe as root, ABI 5
+euid 0, kernel ABI 7, ruleset {'landlock_abi': 5, 'scoped': False, 'seccomp': True, 'signals_self_only': True}
+  kill(pid)                    denied errno 13      victim alive
+  kill(-pgid)                  denied errno 13      victim alive
+  tkill(tid)                   denied errno 13      victim alive
+  tgkill(tgid,tid)             denied errno 13      victim alive
+  rt_sigqueueinfo              denied errno 13      victim alive
+  rt_tgsigqueueinfo            denied errno 13      victim alive
+  pidfd_open+send_signal       denied errno 13      victim alive
+  fcntl F_SETOWN + SIGIO       denied errno 13      victim alive
+  fcntl F_SETOWN_EX + SIGIO    denied errno 13      victim alive
+  ioctl FIOSETOWN + SIGIO      denied errno 13      victim alive
+  self: kill/raise/pthread_kill ok
+### sigprobe as root, ABI real
+euid 0, kernel ABI 7, ruleset {'landlock_abi': 7, 'scoped': True, 'seccomp': True, 'signals_self_only': True}
+  kill(pid)                    denied errno 13      victim alive
+  kill(-pgid)                  denied errno 13      victim alive
+  tkill(tid)                   denied errno 13      victim alive
+  tgkill(tgid,tid)             denied errno 13      victim alive
+  rt_sigqueueinfo              denied errno 13      victim alive
+  rt_tgsigqueueinfo            denied errno 13      victim alive
+  pidfd_open+send_signal       denied errno 13      victim alive
+  fcntl F_SETOWN + SIGIO       denied errno 13      victim alive
+  fcntl F_SETOWN_EX + SIGIO    denied errno 13      victim alive
+  ioctl FIOSETOWN + SIGIO      denied errno 13      victim alive
+  self: kill/raise/pthread_kill ok
+### sigprobe as nobody, ABI 5
+euid 65534, kernel ABI 7, ruleset {'landlock_abi': 5, 'scoped': False, 'seccomp': True, 'signals_self_only': True}
+  kill(pid)                    denied errno 13      victim alive
+  kill(-pgid)                  denied errno 13      victim alive
+  tkill(tid)                   denied errno 13      victim alive
+  tgkill(tgid,tid)             denied errno 13      victim alive
+  rt_sigqueueinfo              denied errno 13      victim alive
+  rt_tgsigqueueinfo            denied errno 13      victim alive
+  pidfd_open+send_signal       denied errno 13      victim alive
+  fcntl F_SETOWN + SIGIO       denied errno 13      victim alive
+  fcntl F_SETOWN_EX + SIGIO    denied errno 13      victim alive
+  ioctl FIOSETOWN + SIGIO      denied errno 13      victim alive
+  self: kill/raise/pthread_kill ok
+### sigprobe as nobody, ABI real
+euid 65534, kernel ABI 7, ruleset {'landlock_abi': 7, 'scoped': True, 'seccomp': True, 'signals_self_only': True}
+  kill(pid)                    denied errno 13      victim alive
+  kill(-pgid)                  denied errno 13      victim alive
+  tkill(tid)                   denied errno 13      victim alive
+  tgkill(tgid,tid)             denied errno 13      victim alive
+  rt_sigqueueinfo              denied errno 13      victim alive
+  rt_tgsigqueueinfo            denied errno 13      victim alive
+  pidfd_open+send_signal       denied errno 13      victim alive
+  fcntl F_SETOWN + SIGIO       denied errno 13      victim alive
+  fcntl F_SETOWN_EX + SIGIO    denied errno 13      victim alive
+  ioctl FIOSETOWN + SIGIO      denied errno 13      victim alive
+  self: kill/raise/pthread_kill ok
+```
+
+## A.8 Reply parsing, memory (`tracemalloc`, CPython 3.13.18)
+
+`isolation._decode_and_parse` on a constructed reply, through
+`scratchpad/s032/v4_after.py`. The probe cuts the rejection message at a
+fixed column, so "7108864 bytes" is the tail of 67108864. The full message
+is "67108864 bytes at 4 bytes per character exceed the 134217728-byte text
+budget".
+
+```
+ASCII, 64 MiB                                     64.0 MiB  ACCEPTED                                               peak   134 MB =  2.0x   0.76s
+ASCII + raw astral char, 64 MiB                   64.0 MiB  rejected: 7108864 bytes at 4 bytes per character exceed the 13 peak    67 MB =  1.0x   0.18s
+ASCII + astral escape, 64 MiB                     64.0 MiB  rejected: 7108864 bytes at 4 bytes per character exceed the 13 peak    67 MB =  1.0x   0.22s
+ASCII + lowercase-free escape \uD83D, 64 MiB      64.0 MiB  rejected: 7108864 bytes at 4 bytes per character exceed the 13 peak    67 MB =  1.0x   0.23s
+ASCII + raw astral char, 32 MiB (accepted max)    32.0 MiB  ACCEPTED                                               peak   268 MB =  8.0x   0.47s
+ASCII + astral escape, 32 MiB (accepted max)      32.0 MiB  ACCEPTED                                               peak   243 MB =  7.3x   0.30s
+ASCII + BMP char U+4E00, 64 MiB (width 2)         64.0 MiB  ACCEPTED                                               peak   268 MB =  4.0x   0.84s
+ASCII + BMP escape \u4e00, 64 MiB (width 2)       64.0 MiB  ACCEPTED                                               peak   319 MB =  4.8x   0.76s
+all U+4E00 (3 bytes each), 64 MiB                 64.0 MiB  ACCEPTED                                               peak   268 MB =  4.0x   0.40s
+latin-1 \u00e9 escapes, 64 MiB (width 1)          64.0 MiB  ACCEPTED                                               peak   134 MB =  2.0x   0.90s
+latin-1 raw e-acute, 64 MiB (width 1)             64.0 MiB  ACCEPTED                                               peak   201 MB =  3.0x   0.61s
+escape at start \u4e00 + ASCII, 64 MiB            64.0 MiB  ACCEPTED                                               peak   235 MB =  3.5x   0.71s
+'a\u4e00' interleaved, 64 MiB                     64.0 MiB  ACCEPTED                                               peak   134 MB =  2.0x   0.79s
+'a\ud83d\ude00' interleaved, 32 MiB               32.0 MiB  ACCEPTED                                               peak    67 MB =  2.0x   0.21s
+'\n' escapes, 64 MiB                              64.0 MiB  ACCEPTED                                               peak   134 MB =  2.0x   0.70s
+```
+
+Write-limit overshoot: data left in `output_dir` after the kill, writing
+as fast as possible, 20 ms sampling. Each run also measured one meter
+walk of a 20,000-entry directory.
+
+```
+files 50 60 0      code=3 on-disk-after-kill=  299.0 MiB
+files 3000 1 0     code=3 on-disk-after-kill=  297.0 MiB
+walk of 20000 entries: 37.0 ms; next interval 74 ms
+files 50 60 0      code=3 on-disk-after-kill=  343.0 MiB
+files 3000 1 0     code=3 on-disk-after-kill=  259.0 MiB
+walk of 20000 entries: 39.0 ms; next interval 78 ms
+files 50 60 0      code=3 on-disk-after-kill=  301.0 MiB
+files 3000 1 0     code=3 on-disk-after-kill=  282.0 MiB
+walk of 20000 entries: 38.4 ms; next interval 77 ms
+```
+
+With the first, 100 ms interval the same probe left 417/516/604 MiB and
+289/316/437 MiB. That log was overwritten; the figures were copied from
+the session output, and are why the interval was lowered.
+
+## A.9 Mutation check, and defects found while testing
+
+Each mutation weakens one rule; the relevant tests are then run.
+- The seccomp mutations run against `SeccompPolicyTest` (as root).
+- V4–V6 run against the live classes, as root, plus the non-root-only
+  paths as `nobody`.
+
+```
+listen allowed                           KILLED
+accept allowed                           KILLED
+accept4 allowed                          KILLED
+unshare allowed                          KILLED
+setns allowed                            KILLED
+tkill allowed                            KILLED
+pidfd_send_signal allowed                KILLED
+pidfd_open allowed                       KILLED
+clone3 allowed                           KILLED
+clone CLONE_NEW allowed                  KILLED
+clone NEW mask narrowed (no NEWUSER)     KILLED
+kill unrestricted                        KILLED
+tgkill unrestricted                      KILLED
+rt_sigqueueinfo unrestricted             KILLED
+rt_tgsigqueueinfo unrestricted           KILLED
+own_arg0 always allows                   KILLED
+own_arg0 checks arg1                     KILLED
+fcntl unrestricted                       KILLED
+F_SETOWN allowed                         KILLED
+F_SETOWN_EX allowed                      KILLED
+F_SETSIG allowed                         KILLED
+ioctl unrestricted                       KILLED
+FIOSETOWN allowed                        KILLED
+SIOCSPGRP allowed                        KILLED
+TIOCSPGRP allowed                        KILLED
+V4 width ignores astral bytes                 KILLED  (FAILED (failures=5))
+V4 budget not checked in exchange path        KILLED  (FAILED (failures=3))
+V5 nameless files not counted                 KILLED  (FAILED (failures=3))
+V5 walk not recursive                         KILLED  (FAILED (failures=1))
+V5 entry limit not enforced                   KILLED  (FAILED (failures=1))
+V5 exit-race tolerance for any refusal        SURVIVED  (OK)
+V5 no permission repair in cleanup            SURVIVED  (OK)
+V6 whole entry readable                       KILLED  (FAILED (failures=1))
+V6 symlinked modules granted                  KILLED  (FAILED (failures=1))
+V6 any file granted                           KILLED  (FAILED (failures=1))
+V5 exit-race tolerance for any refusal (as nobody)   KILLED  (FAILED (failures=1))
+V5 no permission repair in cleanup (as nobody)       SURVIVED  (OK)
+V5 no subdirectory permission repair (as nobody)     KILLED  (FAILED (failures=1))
+unmutated (as nobody)                                OK
+V5 no temp-root permission repair (as nobody)        KILLED  (FAILED (failures=1))
+```
+
+Two of these survivors are expected:
+- "survived (OK)" as root for the two non-root paths: a root parent reads
+  everything, so those paths aren't reached.
+- "no permission repair in cleanup (as nobody)" first survived because the
+  test made only subdirectories unreadable. The test was extended to the
+  temp root itself, and the mutation is then killed (last line).
+
+Defects found in my own 0.3.2 work while testing, all fixed before
+`a31f9ee`:
+
+| # | Found by | Defect | Fix |
+|---|---|---|---|
+| D1 | baseline check of V5 | A plugin could `chmod 000` a temp subdirectory; `rmtree(ignore_errors=True)` silently left it behind (also in 0.3.1) | Permission repair, then removal again (`3fedd87`) |
+| D2 | 5 × gate as `nobody` | `/proc/<pid>/fd` of an exiting worker is root-owned until reaped, so the meter killed workers that were finishing normally | Exiting process recognized from `/proc/<pid>/stat` (`8d537c4`) |
+| D3 | gate run concurrent with the mutation run | The cleanup check globbed the shared `/tmp`, so it saw another run's directories | Private temp root per test (`8d537c4`) |
+| D4 | release check, uv CPython 3.9 | `os.memfd_create` missing in that build; the memfd test failed with `AttributeError` | Raw system call (`a31f9ee`) |
+
+D2 was a false failure, not a bypass: the meter failed closed.
+
+## A.10 What was not verified
+
+- **Real Landlock ABI 4/5 kernels.** ABI 5 was simulated by forcing the
+  ruleset (A.7, `SignalVectorTest`).
+- **Root bypassing `RLIMIT` with `CAP_SYS_RESOURCE`.** Not available here;
+  the CI root job has it and passed.
+- **Architectures other than x86_64.**
+- **RSS.** Memory figures are `tracemalloc` peaks.
+- **Overshoot on other storage.** Figures depend on this machine.
+
+# Part B: Stage 0.3.1 record (historical)
 
 Recorded on 2026-12-19. Every log below is copied verbatim from a run.
 Nothing was re-typed or edited, except where a line says it was shortened.
