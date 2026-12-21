@@ -113,8 +113,9 @@ granted.
 **Writes, in total (since 0.3.2).** Across `ctx.temp_dir` and the growth
 of `ctx.output_dir` during one call, a plugin may add at most 256 MiB of
 disk blocks and 10,000 files or directories. Files it keeps open after
-deleting them, and memfd files, count too. The CLI checks by sampling
-every 20 ms and once after the call, and kills the worker (`agent_crash`,
+deleting them, memfd files, and shared mappings of deleted files count
+too. The CLI checks by sampling every 20 ms until the worker has exited
+(also after it has closed its output) and once after the call, and kills the worker (`agent_crash`,
 "write limit exceeded") when a sample is over the limit. This is not a
 filesystem quota: a fast writer can get past the limit before it is
 noticed (up to 343 MiB was measured), and what it wrote to `output_dir`
@@ -149,6 +150,15 @@ namespaces or signalling other processes:
   PID, of a process group (`0`, negative PIDs), pidfd signalling and
   `F_SETOWN`/`FIOSETOWN` (SIGIO to another process) raise `PermissionError`
   (since 0.3.2; before, only on Landlock ABI ≥ 6).
+- Resource limits, scheduling policy, CPU affinity, nice value and I/O
+  priority can be changed only for the worker itself (PID 0 or
+  `os.getpid()`): `resource.prlimit`, `os.setpriority`,
+  `os.sched_setaffinity` and similar on any other PID, process group or
+  user raise `PermissionError` (since the 0.3.2 closure). `ptrace`,
+  `perf_event_open` and cross-process memory calls are denied.
+- System V IPC (`shmget`, `semget`, `msgget`), POSIX message queues and
+  kernel keyrings are denied (since the 0.3.2 closure).
+  Libraries built on them, such as `sysv_ipc`, therefore don't work.
 - With `network`, **hostnames can't be resolved**: DNS uses UDP, and
   `/etc/resolv.conf` isn't readable. Connect to IP addresses.
 

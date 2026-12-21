@@ -10,7 +10,7 @@ Standard library only. Two commands:
       PR_SET_NO_NEW_PRIVS, and the expected privilege context.
 
   security_verify.py run --context {unprivileged,root} [--json FILE]
-      Runs test_sandbox_remediation, test_sandbox_hardening and
+      Runs test_sandbox_closure, test_sandbox_remediation, test_sandbox_hardening and
       test_plugin_security verbosely,
       prints every test result, then fails unless exactly EXPECTED_TESTS
       tests ran with 0 failures, 0 errors, 0 skips and 0 unexpected
@@ -33,8 +33,8 @@ import unittest
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SRC = os.path.join(ROOT, "src")
 TESTS = os.path.join(ROOT, "tests")
-MODULES = ("test_sandbox_remediation", "test_sandbox_hardening", "test_plugin_security")
-EXPECTED_TESTS = 123         # 31 + 32 + 60 at Stage 0.3.2; a change here must be deliberate
+MODULES = ("test_sandbox_closure", "test_sandbox_remediation", "test_sandbox_hardening", "test_plugin_security")
+EXPECTED_TESTS = 145         # 22 + 31 + 32 + 60 at the 0.3.2 closure; a change must be deliberate
 MIN_ABI = 4                  # filesystem + TCP-port rules: required enforcement; since 0.3.2
                              # no test needs more (signals are also restricted by seccomp)
 CAP_SYS_RESOURCE = 24

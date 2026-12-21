@@ -124,7 +124,8 @@ prefixes or `/usr/lib`. Since 0.3.2 import-path directories outside
 listing-only (`sandbox.list`), with their packages and module files in
 `sandbox.read` (`integrity.import_read_paths`). The worker's `enforcement`
 report includes `landlock_abi`, `filesystem`, `network`, `scoped`,
-`seccomp`, `signals_self_only`, `namespaces_denied`, `listen_denied`,
+`seccomp`, `signals_self_only`, `other_processes_unchangeable`,
+`shared_ipc_denied`, `namespaces_denied`, `listen_denied`,
 `signals`, `capabilities_dropped`, `read_rules`, `list_rules`,
 `optional_absent` and the `rlimits`.
 
@@ -334,6 +335,16 @@ configuration error, `3` agent failure or OS error, `130` interrupted,
 | Text budget before decoding (`isolation.text_width`) | V4: 537 MB parent peak for an accepted 64 MiB reply |
 | Sampled total write limit (`isolation._WriteMeter`); cleanup removes trees the plugin made unreadable | V5: only a per-file limit |
 | Listing-only import-path directories (`integrity.import_read_paths`, `sandbox.list`) | V6: `.env` next to code on `PYTHONPATH` was readable |
+
+### Stage 0.3.2 closure
+
+| Change | Reason (audit of 85efcf7) |
+|---|---|
+| seccomp: `prlimit64`, `sched_set*`, `setpriority`, `ioprio_set` only on PID 0 or self; `ptrace`, `process_vm_*`, `kcmp`, `migrate_pages`, `move_pages`, `perf_event_open`, `process_madvise`, `process_mrelease` denied | F1: a lowered `RLIMIT_CPU` let a plugin get another process killed; F3: scheduling of other same-user processes |
+| seccomp: System V IPC, POSIX message queues, keyrings denied | Shared with other processes and not mediated by Landlock |
+| Write meter samples until the worker process exits, not until its pipes close | F2: 19.9 GiB written after closing the pipes |
+| Write meter counts shared mappings of deleted files (`/proc/<pid>/maps`) | F5: writes through `mmap` after `close` and `unlink` |
+| Iterative, descriptor-relative `_remove_tree`; measuring errors are `crash` failures | F4: deep trees leaked temp storage and were reported as plugin exceptions |
 
 The CLI commands (`agents`, `run`, `pipe`), sequential piping, text and JSON
 modes, stdin support and project layout are unchanged. `plugins` gained

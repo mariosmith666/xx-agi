@@ -23,6 +23,16 @@ code before it was changed. Details, evidence and what remains open are in
 [STAGE_0_3_2_ASSESSMENT.md](STAGE_0_3_2_ASSESSMENT.md) and
 [STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md](STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md).
 
+The Stage 0.3.2 closure fixed five findings of a second self-review of
+commit 85efcf7 (same author again, not independent). The 0.3.2 text
+claimed more than it enforced: `prlimit64` on another process (the kernel
+then kills it), scheduling and I/O priority changes to other processes of
+the same user, unsampled writes once a worker closed its pipes, writes
+through shared mappings of deleted files, and deep directory trees that
+broke cleanup. Shared System V IPC, POSIX message queues and keyrings are
+now denied too. Details are in
+[STAGE_0_3_2_SECURITY_FINAL_REPORT.md](STAGE_0_3_2_SECURITY_FINAL_REPORT.md).
+
 ## 1. What code can do
 
 | Capability | Built-in agents (in-process) | Trusted plugin, Linux x86_64, Landlock ≥ ABI 4 + seccomp (default `required`) | Trusted plugin, `--best-effort` without Landlock or seccomp |
@@ -34,7 +44,9 @@ code before it was changed. Details, evidence and what remains open are in
 | TCP | No | Connect only to approved ports with `network`; `bind`, `listen`, `accept` and `accept4` always denied (0.3.2: `listen` without `bind` used to auto-bind a port) | Yes |
 | UDP, UNIX sockets (pathname and abstract), raw, packet, netlink, SCTP, MPTCP | No | Denied by seccomp, with or without `network`. Only AF_UNIX *stream* socketpairs can be created | Yes |
 | io_uring, x32 and i386 (`int 0x80`) system calls | n/a | Denied by seccomp | Yes |
-| Signal other processes | No | Denied on every Landlock ABI (0.3.2): seccomp allows `kill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` only with the worker's own PID as target, denies `tkill` and the pidfd calls, and denies SIGIO/SIGURG ownership changes. Landlock ABI ≥ 6 scoping applies in addition | Yes |
+| Signal other processes | No | Denied on every Landlock ABI (0.3.2): seccomp allows `kill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` only with the worker's own PID as target, denies `tkill` and the pidfd calls, and denies SIGIO/SIGURG ownership changes. Landlock ABI ≥ 6 scoping applies in addition. Since the closure, also no kernel-generated signal through another process's limits (`prlimit64` below) | Yes |
+| Change other processes: resource limits, scheduling, CPU affinity, nice and I/O priority, debugging | No | Denied (0.3.2 closure): seccomp allows `prlimit64`, `sched_setparam`, `sched_setscheduler`, `sched_setaffinity`, `sched_setattr`, `setpriority` and `ioprio_set` only on PID 0 or the worker's PID (single-process forms only); `ptrace`, `process_vm_readv`/`writev`, `kcmp`, `migrate_pages`, `move_pages`, `perf_event_open`, `process_madvise`, `process_mrelease` always denied. Reading another process's scheduling settings (`getpriority`, `sched_get*`) is still allowed | Yes, for processes of the same user |
+| System V IPC, POSIX message queues, keyrings | n/a | Denied by seccomp (0.3.2 closure): these objects are shared by every process of the user or system and Landlock doesn't mediate them | Yes |
 | Capabilities (as root) | n/a | All dropped (bounding, ambient, effective, permitted, inheritable) and verified | All dropped on x86_64; kept elsewhere |
 | See environment variables | n/a | Only `PATH`, `LC_ALL`, `HOME`, `TMPDIR` | Same (the environment is replaced in either case) |
 | Affect the CLI process (monkeypatching, stdout, exit status) | n/a (it *is* the CLI) | No: separate process, JSON protocol, re-validated in the parent | No (process separation doesn't depend on Landlock) |
@@ -266,7 +278,7 @@ error document. Exit codes are unchanged.
 | Open files | 64 | `RLIMIT_NOFILE` |
 | Core dumps | 0 | `RLIMIT_CORE` |
 | File size | 64 MiB per file with `temp_storage` or `write_output`, 0 otherwise. This is a per-file limit, not a total | `RLIMIT_FSIZE` |
-| Total writes (0.3.2) | Growth of the writable directories over their state at start, plus regular files the worker holds open with no name (unlinked, `O_TMPFILE`, memfd): ≤ 256 MiB of allocated blocks and ≤ 10,000 new entries. **Sampled, not a quota**: checked every 20 ms (or twice the walk time, if longer) while the worker runs and once after it exits, and the worker is killed when a sample is over. It can write more between samples: up to 343 MiB measured with a fast writer (§6.3). A `write_output` directory with more than 20,000 entries is refused | `isolation._WriteMeter` |
+| Total writes (0.3.2) | Growth of the writable directories over their state at start, plus regular files the worker holds open with no name (unlinked, `O_TMPFILE`, memfd): ≤ 256 MiB of allocated blocks and ≤ 10,000 new entries. Since the closure, also shared mappings of deleted files. **Sampled, not a quota**: checked every 20 ms (or twice the walk time, if longer) from start until the worker process has exited, whether or not it still has its pipes open, and once after it exits, and the worker is killed when a sample is over. It can write more between samples: up to 343 MiB measured with a fast writer (§6.3). A `write_output` directory with more than 20,000 entries is refused | `isolation._WriteMeter` |
 | New processes | Denied by seccomp for every UID (threads allowed). `RLIMIT_NPROC=0` only where seccomp is unavailable (ignored for root, and blocks threads) | `sandbox._seccomp_program`, `RLIMIT_NPROC` |
 | Raising any hard limit | Impossible: `CAP_SYS_RESOURCE` is dropped with every other capability, also for UID 0 | `sandbox.drop_capabilities` |
 | Request (task + options) | 48 MiB | `worker.MAX_REQUEST_BYTES` |
@@ -393,6 +405,23 @@ The comparison and the probes that motivated it are in
     `SIOCSPGRP`, `TIOCSPGRP`, which would direct SIGIO/SIGURG at another
     process. Signals the worker sends to itself (`os.kill(os.getpid())`,
     `signal.raise_signal`, `pthread_kill`) work.
+  - Other processes (0.3.2 closure): `prlimit64`, `sched_setparam`,
+    `sched_setscheduler`, `sched_setaffinity` and `sched_setattr` are
+    allowed only when the target PID is 0 or the worker's own PID; reading
+    another process's limits with `prlimit64` is denied too.
+    `setpriority` only with `PRIO_PROCESS`, and `ioprio_set` only with
+    `IOPRIO_WHO_PROCESS`, each for PID 0 or the worker's PID (so the
+    process-group and per-user forms are denied). Before, lowering a busy
+    victim's `RLIMIT_CPU` made the kernel kill it, as root or as an
+    ordinary user, on any Landlock ABI. The worker's other threads can
+    change their own settings with PID 0, not with their thread ID.
+    `ptrace`, `process_vm_readv`, `process_vm_writev`, `kcmp`,
+    `migrate_pages`, `move_pages`, `perf_event_open`, `process_madvise` and
+    `process_mrelease` are always denied. Landlock's ptrace scoping
+    already refused the ptrace-checked ones; the filter doesn't rely on it.
+  - Shared kernel objects (0.3.2 closure): System V shared memory,
+    semaphores and message queues, POSIX message queues (`mq_*`) and the
+    keyring calls (`add_key`, `request_key`, `keyctl`) are denied.
   - x32 system calls and any non-x86_64 ABI, including `int 0x80` (and so
     the i386 `socketcall` multiplexer): denied.
 - **Capabilities (0.3.1).** On Linux x86_64 the worker clears the bounding
@@ -404,13 +433,22 @@ The comparison and the probes that motivated it are in
   root-owned files *inside* its Landlock allowlist.
 - **Resource limits** (§5): applied with `setrlimit` in the worker before
   import. Tested on Linux only.
-- **Write meter (parent, 0.3.2).** While the worker runs, the parent walks
-  `ctx.temp_dir` and `ctx.output_dir` (no symlinks followed, bounded by the
-  entry limit) and stats the regular files in `/proc/<pid>/fd` that have
-  no name left. A directory it can't read, or an fd table it can't read
-  from a live worker (for example after `prctl(PR_SET_DUMPABLE, 0)` with a
-  non-root parent), fails the run. After the worker exits, temporary
-  directories are removed even if the plugin made them unreadable.
+- **Write meter (parent, 0.3.2).** Until the worker process has exited
+  (since the closure, also after it has closed its stdout and stderr), the
+  parent walks `ctx.temp_dir` and `ctx.output_dir` (no symlinks followed,
+  bounded by the entry limit), stats the regular files in `/proc/<pid>/fd`
+  that have no name left, and adds the shared mappings of deleted files
+  listed in `/proc/<pid>/maps` that no open file already covers: their
+  allocated size where `/proc/<pid>/map_files` can be read (root),
+  otherwise their mapped length. A directory it can't read or measure (a
+  path longer than `PATH_MAX`, for example), or an fd table or memory map
+  it can't read from a live worker (for example after
+  `prctl(PR_SET_DUMPABLE, 0)` with a non-root parent), fails the run as a
+  `crash`, never as a plugin exception. After the worker exits, its
+  directories are removed even if the plugin made them unreadable or
+  nested them thousands of levels deep: removal is iterative and
+  descriptor-relative (`isolation._remove_tree`), with no recursion and
+  no path longer than one name.
 
 ### 6.3 What is *not* enforced
 
@@ -439,14 +477,24 @@ The comparison and the probes that motivated it are in
   to `ctx.output_dir` before being killed stays there (temp storage is
   deleted). Measured on the test machine (page-cache writes): up to
   343 MiB before the kill. Deleting pre-existing files in the output
-  directory offsets growth. A file mapped with `mmap` and then closed and
-  unlinked is not seen by the meter; it is bounded by `RLIMIT_AS`.
-  memfd and `O_TMPFILE` files count toward the limit even though they
-  are memory or never get a name.
-- **Signals:** only the four signal-sending calls with a PID argument are
-  filtered by target, and only on Linux x86_64. Signals the kernel itself
-  generates for the worker's own actions (`SIGCHLD` to the parent when it
-  exits, `SIGPIPE` to itself) are unaffected.
+  directory offsets growth. memfd and `O_TMPFILE` files count toward the
+  limit even though they are memory or never get a name. For a shared
+  mapping of a deleted file, a non-root CLI counts the mapped length, not
+  the file's size: data written to such a file before it was unlinked,
+  outside any mapping, and never seen by a sample while it had a name,
+  isn't counted. It is also bounded by `RLIMIT_AS` and freed when the
+  worker exits.
+- **Signals and other processes:** the signal-sending calls and the calls
+  that change another process by PID (above) are filtered by target, and
+  only on Linux x86_64. Signals the kernel itself generates for the
+  worker's own actions (`SIGCHLD` to the parent when it exits, `SIGPIPE`
+  to itself) are unaffected. A plugin can still *read* some information
+  about other processes, such as their nice value or CPU affinity
+  (`getpriority`, `sched_getaffinity`), and can compete with them for CPU
+  and disk bandwidth within its own limits. The filter is a deny list of
+  calls known to act on another process: a call it doesn't name (for
+  example one added by a newer kernel) is allowed, and its effect then
+  depends on the kernel's own permission checks and Landlock.
 - **Reply memory:** the text budget bounds the decoded text and parsed
   strings by width, but per-object overhead, the parser's intermediate
   buffers and other allocations are only measured, not capped.
@@ -516,6 +564,12 @@ and XX-AGI itself.
 | Root workers (0.3) | Kept every capability; could raise hard limits where `CAP_SYS_RESOURCE` exists, and could fork | **Closed in 0.3.1** on Linux x86_64: capabilities dropped and verified, process creation denied by seccomp. The bypass itself couldn't be reproduced in the test container, which lacks `CAP_SYS_RESOURCE`; the drop is verified with `capget` |
 | `RLIMIT_NPROC` under `--best-effort` without seccomp | Ignored for root; blocks threads for others | Documented |
 | Signals to other processes on Landlock ABI 4–5 (0.3.1) | On kernels 6.7–6.11, a plugin could signal other processes of the same user | **Closed in 0.3.2** on Linux x86_64: seccomp target check, verified with the ruleset forced to ABI 5 against 10 signal vectors. Open with `--best-effort` on other architectures |
+| `prlimit64` on other processes (0.3.2, F1) | A plugin lowered another same-user process's `RLIMIT_CPU` and the kernel killed it; it could also shrink the CLI's own limits. As root: every root process | **Closed in the 0.3.2 closure**: PID 0 or self only; verified against busy victims with the ruleset at ABI 5 and as offered |
+| Scheduling of other processes (0.3.2, F3) | A non-root plugin could renice, pin, `SCHED_IDLE` or I/O-idle other processes of the user | **Closed in the 0.3.2 closure**: PID 0 or self only, single-process forms only |
+| Shared System V IPC, POSIX message queues, keyrings | Data shared with other processes of the user, not mediated by Landlock | **Closed in the 0.3.2 closure**: denied |
+| Writes after the worker closes its pipes (0.3.2, F2) | No sampling until exit: 19.9 GiB written against the 256 MiB limit in 8 s | **Closed in the 0.3.2 closure**: sampled until the process exits; overshoot as for any fast writer |
+| Shared mappings of deleted files (0.3.2, F5) | 1.5 GB written through mappings, unseen by the meter | **Reduced in the 0.3.2 closure**: counted from `/proc/<pid>/maps`; mapped length as non-root |
+| Deep directory trees (0.3.2, F4) | Cleanup failed (temp storage leaked) on Python ≤ 3.12; measuring errors were blamed on the plugin | **Closed in the 0.3.2 closure**: iterative descriptor-relative removal; unmeasurable trees fail the run as `crash` |
 | Parent memory parsing a hostile reply | 0.3: up to 491 MB and 12.5 s (measured from the receive buffer). 0.3.1: every measured hostile 64 MiB reply is rejected before parsing, with a peak of at most 251 MB and 2.1 s (4.1 M strings followed by integers), and 134–201 MB for the others. The floor is about 2 × 64 MiB (received bytes + decoded text) | Reduced; a streaming parser was rejected (much slower for valid replies, or a dependency) |
 | Wide characters in an accepted reply (0.3.1) | One astral character made a 64 MiB reply decode to UCS-4 text: 537 MB peak (8.0×) for a reply 0.3.1 accepted | **Reduced in 0.3.2**: text budget before decoding. That reply is now rejected at 67 MB; accepted replies measured at ≤ 319 MB with `tracemalloc` (a 64 MiB ASCII reply with one `\u4e00` escape; 268 MB for the largest accepted reply with an emoji). Not a strict ceiling |
 | Concurrent CLI invocations | Failure counts in `plugin_state.json` may lose updates. Writes are atomic, so the file stays valid | Documented |
