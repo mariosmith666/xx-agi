@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Security verification gate for CI: Stage 0.3.1 sandbox enforcement.
+"""Security verification gate for CI: Stage 0.3.2 sandbox enforcement.
 
 Standard library only. Two commands:
 
   security_verify.py prereqs --context {unprivileged,root}
       Checks the platform before any test runs and fails, with the reason,
       if enforcement can't be exercised: Linux x86_64, CPython >= 3.9,
-      Landlock ABI >= 4 (>= 6 for zero skips), seccomp filter support,
+      Landlock ABI >= 4, seccomp filter support,
       PR_SET_NO_NEW_PRIVS, and the expected privilege context.
 
   security_verify.py run --context {unprivileged,root} [--json FILE]
-      Runs test_sandbox_hardening and test_plugin_security verbosely,
+      Runs test_sandbox_remediation, test_sandbox_hardening and
+      test_plugin_security verbosely,
       prints every test result, then fails unless exactly EXPECTED_TESTS
       tests ran with 0 failures, 0 errors, 0 skips and 0 unexpected
       successes. A skipped enforcement test is never counted as a pass.
@@ -32,10 +33,10 @@ import unittest
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SRC = os.path.join(ROOT, "src")
 TESTS = os.path.join(ROOT, "tests")
-MODULES = ("test_sandbox_hardening", "test_plugin_security")
-EXPECTED_TESTS = 92          # 32 + 60 at Stage 0.3.1; a change here must be deliberate
-MIN_ABI = 4                  # filesystem + TCP-port rules: required enforcement
-ZERO_SKIP_ABI = 6            # test_cannot_signal_the_cli_process needs signal scoping
+MODULES = ("test_sandbox_remediation", "test_sandbox_hardening", "test_plugin_security")
+EXPECTED_TESTS = 123         # 31 + 32 + 60 at Stage 0.3.2; a change here must be deliberate
+MIN_ABI = 4                  # filesystem + TCP-port rules: required enforcement; since 0.3.2
+                             # no test needs more (signals are also restricted by seccomp)
 CAP_SYS_RESOURCE = 24
 PR_GET_NO_NEW_PRIVS = 39
 
@@ -123,9 +124,6 @@ def prereqs(context):
     print(json.dumps({"context": context, **facts}, indent=1), flush=True)
     for k, v in facts.items():
         _annotate("notice", f"[{context}] {k} = {v}")
-    if abi >= MIN_ABI and abi < ZERO_SKIP_ABI:
-        _annotate("warning", f"[{context}] Landlock ABI {abi} < {ZERO_SKIP_ABI}: "
-                             "test_cannot_signal_the_cli_process will be skipped, so the zero-skip gate will fail")
     _summary(f"### Prerequisites ({context})\n\n| check | value |\n|---|---|\n"
              + "\n".join(f"| {k} | `{v}` |" for k, v in facts.items()))
     if problems:

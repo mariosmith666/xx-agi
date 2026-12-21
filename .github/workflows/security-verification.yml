@@ -1,19 +1,19 @@
-# Stage 0.3.1 security verification: proves the Linux sandbox enforcement on a
+# Stage 0.3.2 security verification: proves the Linux sandbox enforcement on a
 # fresh GitHub-hosted x86_64 runner, as an ordinary user and as root.
 #
 # A pass means: the platform offers Landlock ABI >= 4 and the x86_64 seccomp
-# filter, and all 92 tests of test_sandbox_hardening + test_plugin_security
-# ran and passed with 0 skipped, in both contexts. A skipped enforcement test
-# is a failure here, never a pass (scripts/security_verify.py).
-# Zero skips needs Landlock ABI >= 6: test_cannot_signal_the_cli_process
-# depends on signal scoping. On ABI 4-5 that test skips and this workflow fails.
+# filter, and all 123 tests of test_sandbox_remediation + test_sandbox_hardening
+# + test_plugin_security ran and passed with 0 skipped, in both contexts. A
+# skipped enforcement test is a failure here, never a pass
+# (scripts/security_verify.py). Since 0.3.2 no test needs Landlock ABI > 4:
+# signals to other processes are also restricted by the seccomp filter.
 name: security-verification
 
 on:
   push:
-    branches: [claude/stage-0.3.1-audit-remediation]
+    branches: [claude/stage-0.3.1-audit-remediation, stage-0.3.2-security-hardening]
   pull_request:
-    branches: [claude/stage-0.3-plugin-isolation]
+    branches: [claude/stage-0.3-plugin-isolation, claude/stage-0.3.1-audit-remediation]
   workflow_dispatch:
 
 permissions:
