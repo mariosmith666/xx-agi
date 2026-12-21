@@ -126,6 +126,54 @@ def search_path(path: Optional[Sequence[str]] = None) -> List[str]:
     return out
 
 
+# Import-path entries the worker may read in full (V6). Other directory
+# entries are listing-only, plus full read on what can be imported from
+# them: regular packages (a directory with an __init__ module) and module
+# files directly inside. Anything else there (.env, config files, data
+# directories, namespace packages, symlinks) is not readable by the plugin.
+FULL_READ_DIR_NAMES = ("site-packages", "dist-packages")
+MAX_IMPORT_SCAN = 4096   # entries examined per listing-only directory
+
+
+def import_read_paths(import_path: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Split the worker's import path into (read, list) Landlock paths.
+
+    Full read: zip/egg files on the path, directories named site-packages
+    or dist-packages, and the standard library of this interpreter (the
+    worker runs the same one). Every other directory is returned in `list`
+    (FS_READ_DIR only) and its importable children in `read`. Symlinked
+    children are skipped: a rule would follow them to wherever they point."""
+    import json  # stdlib, never frozen: locates the standard library directory
+
+    stdlib = os.path.dirname(os.path.dirname(os.path.realpath(json.__file__)))
+    suffixes = tuple(machinery.all_suffixes())
+    read: List[str] = []
+    listing: List[str] = []
+    for entry in import_path:
+        if (not os.path.isdir(entry) or os.path.basename(entry) in FULL_READ_DIR_NAMES
+                or entry == stdlib or entry.startswith(stdlib + os.sep)):
+            read.append(entry)
+            continue
+        listing.append(entry)
+        try:
+            with os.scandir(entry) as it:
+                for n, child in enumerate(it):
+                    if n >= MAX_IMPORT_SCAN:
+                        break
+                    name = child.name
+                    if child.is_dir(follow_symlinks=False):
+                        if name.isidentifier() and any(
+                                os.path.isfile(os.path.join(child.path, "__init__" + suffix))
+                                for suffix in suffixes):
+                            read.append(child.path)
+                    elif child.is_file(follow_symlinks=False):
+                        if name.split(".", 1)[0].isidentifier() and name.endswith(suffixes):
+                            read.append(child.path)
+        except OSError:
+            pass   # unreadable here: nothing in it is granted beyond listing
+    return read, listing
+
+
 def _spec_file(spec: Optional[machinery.ModuleSpec]) -> Optional[str]:
     if spec is None or spec.origin in (None, "built-in", "frozen") or not spec.has_location:
         return None

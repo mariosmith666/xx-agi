@@ -29,11 +29,12 @@ import threading
 import time
 import tracemalloc
 import unittest
+import uuid
 
-from helpers import HAS_SANDBOX, SRC
+from helpers import HAS_SANDBOX, SRC, PluginTest
 from test_plugin_security import SecurityTest
 
-from xxagi import isolation, sandbox
+from xxagi import integrity, isolation, sandbox
 
 needs_sandbox = unittest.skipUnless(HAS_SANDBOX, "needs Landlock ABI >= 4 and seccomp on x86_64")
 
@@ -231,6 +232,15 @@ class Plugin(Agent):
                     os.close(fds[i])
             time.sleep(float(hold))
             r["written"] = int(count)
+        elif cmd == "imports":
+            import importlib
+            spec = json.loads(arg)
+            for path in spec["read"]:
+                r["read " + path] = attempt(lambda: open(path).read())
+            for path in spec["list"]:
+                r["list " + path] = attempt(lambda: sorted(os.listdir(path)))
+            for name in spec["import"]:
+                r["import " + name] = attempt(lambda: importlib.import_module(name).VALUE)
         return Result(json.dumps(r))
 '''
 
@@ -505,6 +515,86 @@ class WriteLimitTest(RemediationTest):
         self.assertEqual(code, 3, (out, err))
         self.assertIn(f"holds more than {isolation.MAX_BASELINE_ENTRIES} entries", err)
         self.assertFalse(os.path.exists(os.path.join(out_dir, "f00000")))
+
+
+class ImportPathLayout:
+    """A non-site import-path directory with secrets next to importable code,
+    and a site-packages directory, both added to the CLI's sys.path."""
+
+    def build(self, test):
+        tag = uuid.uuid4().hex[:8]
+        self.helper, self.pkg, self.ns, self.link, self.dep = (
+            f"helper_{tag}", f"pkg_{tag}", f"ns_{tag}", f"linked_{tag}", f"sdep_{tag}")
+        self.proj = test.mkdir("proj")
+        test.write("proj/.env", "API_KEY=sk-test-SECRET\n")
+        test.write("proj/config.json", '{"token": "SECRET"}')
+        test.write("proj/data/notes.txt", "SECRET notes")
+        test.write(f"proj/{self.helper}.py", "VALUE = 'helper'\n")
+        test.write(f"proj/{self.pkg}/__init__.py", "VALUE = 'pkg'\n")
+        test.write(f"proj/{self.pkg}/res.txt", "package data")
+        test.write(f"proj/{self.ns}/mod.py", "VALUE = 'ns'\n")
+        target = test.write("elsewhere/real_module.py", "VALUE = 'linked'\n")
+        os.symlink(target, os.path.join(self.proj, self.link + ".py"))
+        self.site = test.mkdir("venv/lib/python3/site-packages")
+        test.write("venv/lib/python3/site-packages/.env", "SITE_SECRET\n")
+        test.write(f"venv/lib/python3/site-packages/{self.dep}/__init__.py", "VALUE = 'dep'\n")
+        for d in (self.proj, self.site):
+            sys.path.append(d)
+            test.addCleanup(sys.path.remove, d)
+        for m in (self.helper, self.pkg, self.ns, self.ns + ".mod", self.link, self.dep):
+            test.addCleanup(sys.modules.pop, m, None)
+        return self
+
+
+class ImportReadPathsTest(PluginTest):
+    """V6: classification of import-path entries (no sandbox needed)."""
+
+    def test_classification(self):
+        lay = ImportPathLayout().build(self)
+        proj, site = os.path.realpath(lay.proj), os.path.realpath(lay.site)
+        read, listing = integrity.import_read_paths([proj, site])
+        self.assertEqual(listing, [proj])
+        self.assertIn(site, read)
+        self.assertIn(os.path.join(proj, lay.helper + ".py"), read)
+        self.assertIn(os.path.join(proj, lay.pkg), read)
+        for name in (".env", "config.json", "data", lay.ns, lay.link + ".py"):
+            self.assertNotIn(os.path.join(proj, name), read, name)
+        self.assertNotIn(proj, read)
+
+    def test_stdlib_and_files_stay_readable(self):
+        import json as _json
+        stdlib = os.path.dirname(os.path.dirname(os.path.realpath(_json.__file__)))
+        zipped = self.write("deps.zip", "")
+        read, listing = integrity.import_read_paths([stdlib, zipped])
+        self.assertEqual((sorted(read), listing), (sorted([stdlib, zipped]), []))
+
+
+@needs_sandbox
+class ImportPathTest(RemediationTest):
+    """V6: files next to importable code on PYTHONPATH are not readable."""
+
+    def test_secrets_unreadable_imports_work(self):
+        lay = ImportPathLayout().build(self)
+        p = lambda *parts: os.path.join(lay.proj, *parts)
+        self.make_probe()
+        spec = {"read": [p(".env"), p("config.json"), p("data", "notes.txt"), p(lay.pkg, "res.txt"),
+                         os.path.join(lay.site, ".env")],
+                "list": [lay.proj],
+                "import": [lay.helper, lay.pkg, lay.ns + ".mod", lay.link, lay.dep]}
+        r = self.probe("imports " + json.dumps(spec))
+        for path in (p(".env"), p("config.json"), p("data", "notes.txt")):
+            self.assertEqual(r["read " + path], "denied:PermissionError:13", path)
+        self.assertNotIn("SECRET", json.dumps({k: v for k, v in r.items() if lay.proj in k}))
+        self.assertEqual(r["import " + lay.helper], "ok:helper")
+        self.assertEqual(r["import " + lay.pkg], "ok:pkg")
+        self.assertEqual(r["import " + lay.dep], "ok:dep")
+        # Documented limits of the policy:
+        self.assertTrue(r["list " + lay.proj].startswith("ok:"))            # names are visible
+        self.assertIn(".env", r["list " + lay.proj])
+        self.assertEqual(r["read " + p(lay.pkg, "res.txt")], "ok:package data")  # package dirs are whole
+        self.assertEqual(r["read " + os.path.join(lay.site, ".env")], "ok:SITE_SECRET\n")
+        self.assertTrue(r["import " + lay.ns + ".mod"].startswith("denied:"), r)  # namespace packages
+        self.assertTrue(r["import " + lay.link].startswith("denied:"), r)          # symlinked modules
 
 
 # ------------------------------------------------------------------- V4

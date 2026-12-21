@@ -279,19 +279,23 @@ def runtime_read_paths(import_path: Sequence[str]) -> Tuple[List[str], List[str]
 # ------------------------------------------------------------------ Landlock
 def apply_landlock(read_paths: Sequence[str], write_paths: Sequence[str],
                    network_ports: Optional[Sequence[int]],
-                   optional_read_paths: Sequence[str] = ()) -> Dict[str, Any]:
+                   optional_read_paths: Sequence[str] = (),
+                   list_paths: Sequence[str] = ()) -> Dict[str, Any]:
     """Restrict this process with Landlock. Returns what is enforced.
 
     `network_ports=None` means no network at all; a list allows TCP connect
     to exactly those ports. Every path in `read_paths` and `write_paths` is
     required: a missing one raises SandboxError (never silently skipped).
     Paths in `optional_read_paths` that are missing are listed in
-    `optional_absent`. Raises SandboxError if Landlock is present but a step
+    `optional_absent`. Directories in `list_paths` may be listed (names of
+    entries beneath them) but nothing in them read, unless another rule
+    allows it; they are required too. Raises SandboxError if Landlock is present but a step
     fails (a partial sandbox is never reported as a full one).
     """
     abi = landlock_abi()
     report: Dict[str, Any] = {"landlock_abi": abi, "filesystem": False, "network": False,
-                              "scoped": False, "read_rules": 0, "optional_absent": []}
+                              "scoped": False, "read_rules": 0, "list_rules": 0,
+                              "optional_absent": []}
     if abi < 1:
         return report
     libc = _libc()
@@ -310,6 +314,7 @@ def apply_landlock(read_paths: Sequence[str], write_paths: Sequence[str],
                                     | FS_MAKE_SOCK | FS_IOCTL_DEV))
         rules: List[tuple] = [(p, read_rights, True) for p in read_paths]
         rules += [(p, read_rights, False) for p in optional_read_paths]
+        rules += [(p, FS_READ_DIR, True) for p in list_paths]
         rules += [(p, write_rights, True) for p in write_paths]
         rules.append(("/dev/null", FS_READ_FILE | FS_WRITE_FILE, True))
         for path, rights, required in rules:
@@ -323,12 +328,16 @@ def apply_landlock(read_paths: Sequence[str], write_paths: Sequence[str],
             try:
                 if not _stat.S_ISDIR(os.fstat(fd).st_mode):
                     rights &= _FILE_RIGHTS
+                    if not rights & handled:   # a listing rule on a non-directory grants nothing
+                        continue
                 rule = _PathBeneathAttr(rights & handled, fd)
                 if libc.syscall(_SYS_ADD_RULE, ctypes.c_int(ruleset), ctypes.c_int(_RULE_PATH_BENEATH),
                                 ctypes.byref(rule), ctypes.c_uint32(0)) < 0:
                     raise _err(f"landlock_add_rule({path!r})")
                 if rights & FS_READ_FILE:
                     report["read_rules"] += 1
+                elif rights == FS_READ_DIR:
+                    report["list_rules"] += 1
             finally:
                 os.close(fd)
         if abi >= 4:

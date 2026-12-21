@@ -37,7 +37,7 @@ from . import isolation, plugin_config as pc
 from .agent import (NAME_RE, Agent, AgentError, AgentFailure, Context, Result, validate_agent_class,
                     validate_result)
 from .capabilities import NETWORK, READ_ROOT, TEMP_STORAGE, WRITE_OUTPUT
-from .integrity import IntegrityError, PluginFiles, distribution_of, inspect_files, \
+from .integrity import IntegrityError, PluginFiles, distribution_of, import_read_paths, inspect_files, \
     parse_entry_point, search_path
 from .options import KEY_RE, ChoiceOption, IntOption, Option
 from .sanitize import safe_text
@@ -307,13 +307,17 @@ class Registry:
     def _call(self, entry: PluginEntry, op: str, extra: Dict[str, Any], temp_dir: Optional[str] = None,
               read: Iterable[str] = (), write: Iterable[str] = ()) -> isolation.WorkerReply:
         rec = entry.record
+        import_read, import_list = import_read_paths(self.import_path)
         request = {
             "protocol": 1, "op": op,
             "plugin": {"name": entry.name, "module": entry.files.module, "attr": entry.files.attr},
             "limits": {"timeout_seconds": rec.timeout_seconds, "memory_mb": rec.memory_mb},
             # The worker adds the runtime paths its interpreter needs (stdlib,
             # lib-dynload, shared-library directories); see sandbox.runtime_read_paths.
-            "sandbox": {"read": sorted(set(self.import_path) | {entry.files.root} | set(read)),
+            # Import-path entries outside site-packages and the standard
+            # library are listing-only; see integrity.import_read_paths.
+            "sandbox": {"read": sorted(set(import_read) | {entry.files.root} | set(read)),
+                        "list": sorted(set(import_list)),
                         "write": list(write),
                         "network_ports": list(rec.network_ports) if NETWORK in rec.grants else None,
                         "required": rec.enforcement == "required"},
