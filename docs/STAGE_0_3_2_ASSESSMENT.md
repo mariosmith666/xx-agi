@@ -153,3 +153,21 @@ the plugin, but file contents can't be read.
 - a single-module plugin can no longer read files next to it.
 
 Both are documented.
+
+## Post-implementation note
+
+This assessment is kept as written before the changes. The implementation
+differs from it in four places; the reasons are in
+[STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md](STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md):
+
+- **V5 sampling interval:** 20 ms, not ≥ 100 ms. At 100 ms, up to
+  604 MiB was written before the kill.
+- **V5 also counts open files with no name:** unlinked files, `O_TMPFILE`
+  files and memfds. It also fails the run when it can't measure, and the
+  cleanup now removes unreadable trees.
+- **V6 is not purely listing-only.** Packages and module files inside
+  listed directories stay readable. Otherwise `xxagi` itself, loaded from
+  a source checkout on `PYTHONPATH`, would not import.
+- **The signal test:** besides removing its skip,
+  `test_cannot_signal_the_cli_process` now asserts `PermissionError`
+  instead of the EPERM message text. The filter answers `EACCES`.
