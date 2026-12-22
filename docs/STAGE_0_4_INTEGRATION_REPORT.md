@@ -1,5 +1,11 @@
 # Stage 0.4 Integration Report
 
+> **Superseded status (completion work).** This report records the first
+> part of Stage 0.4 (commit `b345528`) and is kept as written. The Coder,
+> the sandboxed test runner and workflows 1–7 were added afterwards. The
+> current status is in
+> [STAGE_0_4_COMPLETION_REPORT.md](STAGE_0_4_COMPLETION_REPORT.md).
+
 - **Branch:** `stage-0.4-integration`, based on
   `stage-0.3.2-security-verification`.
 - **Status: PARTIALLY IMPLEMENTED, TESTED.** The orchestration core,

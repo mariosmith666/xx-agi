@@ -10,7 +10,12 @@ and seccomp**. Read
 | Document | Contents |
 |---|---|
 | [docs/ORCHESTRATION.md](docs/ORCHESTRATION.md) | Stage 0.4: `xx orchestrate` task plans, task states, retries, timeouts, acceptance checks, critic, run records |
-| [docs/STAGE_0_4_INTEGRATION_REPORT.md](docs/STAGE_0_4_INTEGRATION_REPORT.md) | Stage 0.4: architecture inventory, what was built, integration workflows, what is not done (Coder) |
+| [docs/STAGE_0_4_INTEGRATION_REPORT.md](docs/STAGE_0_4_INTEGRATION_REPORT.md) | Stage 0.4 (first part): architecture inventory, orchestration engine |
+| [docs/STAGE_0_4_SANDBOXED_TEST_RUNNER.md](docs/STAGE_0_4_SANDBOXED_TEST_RUNNER.md) | Stage 0.4: sandboxed test runner (requests, workspace copies, enforcement, hard vs sampled limits) |
+| [docs/STAGE_0_4_CODER_AGENT.md](docs/STAGE_0_4_CODER_AGENT.md) | Stage 0.4: Coder agent and model providers (mock; real adapter unverified) |
+| [docs/STAGE_0_4_END_TO_END_WORKFLOWS.md](docs/STAGE_0_4_END_TO_END_WORKFLOWS.md) | Stage 0.4: permissions, messages, workflows 1–7 |
+| [docs/STAGE_0_4_COMPLETION_REPORT.md](docs/STAGE_0_4_COMPLETION_REPORT.md) | Stage 0.4: acceptance gate and results |
+| [docs/STAGE_0_3_2_F5_ASSESSMENT.md](docs/STAGE_0_3_2_F5_ASSESSMENT.md) | F5 residual: measurements and options for the owner's decision |
 | [docs/MASTER_PROGRAMME_PROGRESS.md](docs/MASTER_PROGRAMME_PROGRESS.md) | Programme progress record and handoff |
 | [docs/STAGE_0_3_2_SECURITY_FINAL_REPORT.md](docs/STAGE_0_3_2_SECURITY_FINAL_REPORT.md) | Stage 0.3.2 closure: five findings of the audit of 85efcf7 (other-process limits and scheduling, unsampled writes after closed pipes, deleted mappings, deep trees); fixes, tests, evidence and what remains open |
 | [docs/STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md](docs/STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md) | Stage 0.3.2: six self-review findings (listen, signals, namespaces, reply memory, total writes, import-path reads); fixes, tests, results and remaining limits |
@@ -56,7 +61,14 @@ xx pipe researcher,analyst latency --root ./logs  # chain: each output feeds the
 xx run researcher error -o limit=20 --json        # options and JSON output
 xx run researcher todo -o symlinks=inside         # follow symlinks that stay inside --root
 xx --debug run myplugin x                         # traceback if an agent crashes
+xx orchestrate docs/examples/coder_workflow.json --root PROJECT   # researcher -> coder -> analyst
 ```
+
+The `coder` agent needs a model provider (`XXAGI_MODEL_PROVIDER`). None is
+configured by default, so it fails with `dependency_unavailable`; the real
+adapter is unverified. It never writes to the project: it returns a patch
+tested in the sandboxed test runner. See
+[docs/STAGE_0_4_CODER_AGENT.md](docs/STAGE_0_4_CODER_AGENT.md).
 
 Exit codes: `0` ok, `1` no result, `2` usage or configuration error, `3`
 agent failure or OS error, `130` interrupted, `141` output pipe closed.
@@ -163,7 +175,7 @@ worker protocol.
 ## Tests
 
 ```bash
-python -m unittest discover -s tests          # 331 tests
+python -m unittest discover -s tests          # 462 tests
 scripts/release_check.sh python3.9 python3.13 # compile, 3 consecutive runs, CLI smoke tests
 ```
 

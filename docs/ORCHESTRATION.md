@@ -8,6 +8,7 @@ checks, an advisory critic, and a complete run record.
 xx orchestrate docs/examples/research_analysis.json --root docs
 xx orchestrate plan.json --json                  # full run record on stdout
 xx orchestrate plan.json --record run.json       # also write it (new file, 0600)
+xx orchestrate plan.json --grant read_root       # grant only these permissions (or 'none')
 xx agents --json                                 # every agent's contract
 ```
 
@@ -39,7 +40,7 @@ xx agents --json                                 # every agent's contract
 | `options` | The agent's declared options, validated as `-o` would be |
 | `timeout` | Seconds per attempt, 0.1–3600 (default 60) |
 | `retries` | 0–3 further attempts. Only after a timeout or an agent fault (exception, crash); never after invalid input, a permission refusal, or a contract or protocol violation |
-| `accept` | Acceptance criteria: `ok`, `output_nonempty`, `output_contains`, `data_has`, `data_min_items`, `data_equals`, `no_warnings` |
+| `accept` | Acceptance criteria: `ok`, `output_nonempty`, `output_contains`, `data_has`, `data_min_items`, `data_equals`, `no_warnings`; for agents that report changes and tests (the Coder): `files_exist`, `files_modified`, `only_files`, `tests_passed`, `original_unchanged` (see `orchestration/verify.py`) |
 
 A plan is rejected before anything runs if it is not strict JSON, has an
 unknown key, a duplicate or malformed id, an unknown, self or cyclic
@@ -93,7 +94,20 @@ failure unless the plan accepts it (`"accept": {"ok": false}`).
   - `verification`: each check, and whether all passed;
   - `error`;
 - `events`: each state change, with its sequence number and monotonic time;
+- `grants`: the permissions this run granted;
+- `messages`: every hand-over (task input, result, failure) with run, task,
+  sender and recipient ids set by the engine;
 - `critic`.
+
+## Permissions and messages (Stage 0.4)
+
+Before a task runs, its agent's declared permissions must lie within its
+role's ceiling and the run's grants (`--grant`). Otherwise it fails with
+`permission_denied` and does not run. A built-in without `read_root` gets
+no root in its context. Identity fields of messages come from the engine
+only; agent output is always just a message body. Details and the
+per-component table:
+[STAGE_0_4_END_TO_END_WORKFLOWS.md](STAGE_0_4_END_TO_END_WORKFLOWS.md).
 
 The record is the observability layer for Stage 0.4. It holds no
 secrets: plugin environment and diagnostics are not included.
@@ -121,6 +135,8 @@ verification, and a run with no findings is not thereby correct.
 - **A built-in agent can't be pre-empted.** On timeout the engine stops
   waiting and discards the result, but the attempt's thread finishes in
   the background. Plugins are also killed by their own worker timeout.
-- **No agent generates content with a model.** `researcher` searches
-  local files only (no internet). `analyst` computes descriptive
-  statistics. There is no Coder agent yet.
+- **Model use is limited to the Coder,** and only with a configured
+  provider (none by default; the real adapter is unverified).
+  `researcher` searches local files only (no internet). `analyst`
+  computes descriptive statistics. See
+  [STAGE_0_4_CODER_AGENT.md](STAGE_0_4_CODER_AGENT.md).
