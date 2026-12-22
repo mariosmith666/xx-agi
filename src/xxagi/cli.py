@@ -78,6 +78,9 @@ def _parser() -> argparse.ArgumentParser:
     orch.add_argument("--json", action="store_true", help="print the full run record as JSON")
     orch.add_argument("--record", metavar="FILE",
                       help="also write the run record to FILE (must not exist)")
+    orch.add_argument("--grant", metavar="PERMS",
+                      help="comma-separated permissions this run grants, or 'none' "
+                           "(default: all; see docs/STAGE_0_4_END_TO_END_WORKFLOWS.md)")
     return p
 
 
@@ -243,7 +246,12 @@ def _write_record(path: str, text: str) -> None:
 
 def _orchestrate(args: argparse.Namespace, reg: Registry) -> int:
     from .orchestration import CancelToken, Orchestrator, PlanError, load_plan
+    from .orchestration.permissions import parse_grants
 
+    try:
+        grants = parse_grants(args.grant)
+    except ValueError as exc:
+        raise ConfigError(f"invalid --grant: {exc}") from None
     try:
         plan = load_plan(_read_plan(args.plan))
     except PlanError as exc:
@@ -252,7 +260,7 @@ def _orchestrate(args: argparse.Namespace, reg: Registry) -> int:
         raise ConfigError(f"record file {safe_text(args.record)!r} already exists")
     cancel = CancelToken()
     try:
-        run = Orchestrator(reg, root=args.root).run(plan, cancel)
+        run = Orchestrator(reg, root=args.root, grants=grants).run(plan, cancel)
     except KeyboardInterrupt:
         return EXIT_INTERRUPT
     record = run.to_json()

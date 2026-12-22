@@ -61,6 +61,7 @@ _FAILURE_KINDS = {
     "sandbox": PERMISSION_DENIED,
     "blocked": PERMISSION_DENIED,
     "unavailable": DEPENDENCY_UNAVAILABLE,
+    "model": MODEL_FAILURE,
 }
 
 

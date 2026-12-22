@@ -24,6 +24,16 @@ What it does not do
   their own worker timeout.
 * Plugins keep every sandbox restriction: the engine calls them only
   through the registry, never directly.
+
+Permissions and messages (Stage 0.4)
+* Before a task runs, its agent's declared permissions are checked against
+  its role's ceiling and the run's grants (see permissions.py); a task that
+  needs more fails with permission_denied without running. A built-in
+  without read_root gets no project root in its Context.
+* Every hand-over is a Message whose sender, recipient, run and task ids
+  are set by the engine. Text an agent produces is only ever a message
+  body: it cannot change who sent it, which task it belongs to, or any
+  permission, however it is formatted.
 """
 from __future__ import annotations
 
@@ -40,6 +50,7 @@ from ..registry import Registry
 from ..strictjson import describe_exception, type_name
 from . import states as S
 from .plan import Plan, PlanError
+from . import permissions as P
 from .verify import Check, check_result
 
 MAX_RECORD_OUTPUT_CHARS = 100_000
@@ -71,6 +82,23 @@ class Event:
     def to_json(self) -> Dict[str, Any]:
         return {"seq": self.seq, "at": round(self.at, 6), "task": self.task, "from": self.old,
                 "to": self.new, "reason": self.reason}
+
+
+@dataclass(frozen=True)
+class Message:
+    """A hand-over between components. Identity fields come from the engine only."""
+    id: str
+    run_id: str
+    task_id: str
+    sender: str        # "orchestrator" or "task:<id>/<agent>"
+    recipient: str     # "task:<id>/<agent>" or "orchestrator"
+    kind: str          # "task" | "result" | "failure"
+    body: str
+
+    def to_json(self) -> Dict[str, Any]:
+        return {"id": self.id, "run_id": self.run_id, "task_id": self.task_id,
+                "sender": self.sender, "recipient": self.recipient, "kind": self.kind,
+                "body": strictjson.clip(self.body, 2000), "body_chars": len(self.body)}
 
 
 @dataclass
@@ -120,6 +148,8 @@ class Run:
     started_wall: float = 0.0
     duration: float = 0.0
     findings: List[Dict[str, Any]] = field(default_factory=list)   # critic, advisory
+    messages: List[Message] = field(default_factory=list)
+    grants: List[str] = field(default_factory=list)
 
     @property
     def final(self) -> Optional[TaskRun]:
@@ -135,6 +165,8 @@ class Run:
                 "order": list(self.plan.order),
                 "tasks": [self.tasks[i].to_json() for i in self.plan.order if i in self.tasks],
                 "events": [e.to_json() for e in self.events],
+                "grants": list(self.grants),
+                "messages": [m.to_json() for m in self.messages],
                 "critic": {"advisory": True,
                            "note": "deterministic checks by the same system; not independent "
                                    "verification and not proof of correctness",
@@ -144,8 +176,10 @@ class Run:
 class Orchestrator:
     def __init__(self, registry: Registry, root: Optional[str] = ".",
                  on_event: Optional[Callable[[Event], None]] = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 grants: Optional[frozenset] = None):
         self.registry = registry
+        self.grants = P.DEFAULT_GRANTS if grants is None else frozenset(grants)
         self.root = root
         self.on_event = on_event
         self.clock = clock
@@ -187,7 +221,7 @@ class Orchestrator:
     def run(self, plan: Plan, cancel: Optional[CancelToken] = None) -> Run:
         cancel = cancel or CancelToken()
         self._t0 = self.clock()
-        run = Run(uuid.uuid4().hex, plan, started_wall=time.time())
+        run = Run(uuid.uuid4().hex, plan, started_wall=time.time(), grants=sorted(self.grants))
         run.tasks = {t.id: TaskRun(t.id, t.agent) for t in plan.tasks}
         try:
             self._move(run, None, S.VALIDATING)
@@ -253,21 +287,32 @@ class Orchestrator:
             return
         if task.state == S.WAITING:
             self._move(run, task, S.READY, "dependencies completed")
+        try:
+            _, perms = P.check(self.registry, spec.agent, self.grants)
+        except P.PermissionDenied as exc:
+            self._fail(run, task, S.PERMISSION_DENIED, "permission", str(exc))
+            return
+        me = f"task:{tid}/{spec.agent}"
         text = spec.input if spec.input is not None else "\n".join(
             run.tasks[d].result.output for d in spec.input_from)   # type: ignore[union-attr]
+        senders = ["orchestrator"] if spec.input is not None else [
+            f"task:{d}/{run.tasks[d].agent}" for d in spec.input_from]
+        self._message(run, tid, "+".join(senders), me, "task", text)
+        root = self.root if P.READ_ROOT in perms else None
         for number in range(1, spec.retries + 2):
             if cancel.cancelled:
                 self._move(run, task, S.CANCELLED, cancel.reason)
                 return
             self._move(run, task, S.RUNNING, f"attempt {number}")
             started = self.clock()
-            outcome = self._attempt(spec.agent, text, options, spec.timeout)
+            outcome = self._attempt(spec.agent, text, options, spec.timeout, root)
             duration = self.clock() - started
             if isinstance(outcome, Result):
                 task.attempts.append(Attempt(number, started - self._t0, duration, "ok"))
                 task.result = outcome
                 self._move(run, task, S.VERIFYING)
-                task.checks = check_result(outcome, spec.accept)
+                self._message(run, tid, me, "orchestrator", "result", outcome.output)
+                task.checks = check_result(outcome, spec.accept, self.root)
                 failed = [c for c in task.checks if not c.passed]
                 if failed:
                     self._fail(run, task, S.VERIFICATION_FAILURE, "verification",
@@ -284,12 +329,17 @@ class Orchestrator:
             if S.retryable_failure(kind, category) and number <= spec.retries and not cancel.cancelled:
                 self._move(run, task, S.READY, f"retry after {category}")
                 continue
+            self._message(run, tid, me, "orchestrator", "failure", f"{category}: {message}")
             self._fail(run, task, category, kind, message)
             return
 
-    def _attempt(self, agent_name: str, text: str, options: Dict[str, Any], timeout: float):
+    def _message(self, run: Run, tid: str, sender: str, recipient: str, kind: str, body: str) -> None:
+        run.messages.append(Message(uuid.uuid4().hex, run.id, tid, sender, recipient, kind, body))
+
+    def _attempt(self, agent_name: str, text: str, options: Dict[str, Any], timeout: float,
+                 root: Optional[str] = None):
         """One agent call. Returns a validated Result or (category, kind, message)."""
-        ctx = Context(root=self.root, options=dict(options))
+        ctx = Context(root=root, options=dict(options))
         box: Dict[str, Any] = {}
 
         def target() -> None:
