@@ -2,8 +2,8 @@
 # fresh GitHub-hosted x86_64 runner, as an ordinary user and as root.
 #
 # A pass means: the platform offers Landlock ABI >= 4 and the x86_64 seccomp
-# filter, and all 145 tests of test_sandbox_closure + test_sandbox_remediation
-# + test_sandbox_hardening + test_plugin_security ran and passed with 0
+# filter, and all 168 tests of test_sandbox_closure + test_sandbox_remediation
+# + test_sandbox_hardening + test_plugin_security + test_testrunner ran and passed with 0
 # skipped, in both contexts. A
 # skipped enforcement test is a failure here, never a pass
 # (scripts/security_verify.py). Since 0.3.2 no test needs Landlock ABI > 4:
