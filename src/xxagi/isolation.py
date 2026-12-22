@@ -35,6 +35,7 @@ from typing import Any, Dict, List, Optional
 
 from . import strictjson
 from .plugin_config import strict_loads
+from .sandbox import FILE_SIZE_LIMIT
 from .worker import MAX_REQUEST_BYTES, PROTOCOL
 
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -70,6 +71,11 @@ MAX_WRITE_BYTES = 256 * 1024 * 1024   # allocated blocks (st_blocks * 512)
 MAX_WRITE_ENTRIES = 10_000            # new directory entries
 MAX_BASELINE_ENTRIES = 20_000         # larger write_output directories are refused
 WRITE_SAMPLE_INTERVAL = 0.02          # seconds; raised to 2x the walk time
+# F5 remediation: a deleted file that the meter cannot measure is charged
+# as the largest file the worker could have filled: RLIMIT_FSIZE (or the
+# largest file already in a writable directory, if bigger), plus room for
+# metadata blocks (extent or indirect blocks, an xattr block).
+UNMEASURED_FILE_MARGIN = 1024 * 1024
 # The only modules a worker may be started from: the plugin worker and the
 # test-runner worker (Stage 0.4). The command line is never built from input.
 WORKER_MODULES = {"plugin": "xxagi.worker", "testrun": "xxagi.testrunner.worker"}
@@ -383,20 +389,33 @@ def _remove_tree_fd(path: str) -> bool:
 
 
 class _WriteMeter:
-    """Disk use of the worker's writable directories plus its nameless open
-    files. Symlinks are not followed; hard links count once per name
-    (overcounting is the safe direction). A directory that can't be read
-    makes the measurement fail, which fails the run."""
+    """Disk use of the worker's writable directories plus the deleted files
+    it still holds. Symlinks are not followed; hard links count once per
+    name (overcounting is the safe direction). A directory that can't be
+    read makes the measurement fail, which fails the run.
+
+    A deleted file survives only while something references it. The worker
+    can reference one through a descriptor (/proc/<pid>/fd: measured
+    exactly) or a memory mapping (/proc/<pid>/maps). The sandbox denies the
+    other ways (descriptor passing, Landlock rules; see sandbox.py). A
+    mapped deleted file is measured through /proc/<pid>/map_files where
+    this process may stat it (root, normally); otherwise, and whenever the
+    entry can't be read or doesn't match, it is charged `file_charge`, an
+    upper bound on what one file can hold. Each file (device, inode) is
+    counted once, however many descriptors and mappings refer to it."""
 
     def __init__(self, dirs: List[str]):
         self.dirs = list(dirs)
+        self.largest = 0
         try:
-            self.base_bytes, self.base_entries = self._walk(MAX_BASELINE_ENTRIES, "at start")
+            self.base_bytes, self.base_entries = self._walk(MAX_BASELINE_ENTRIES, "at start",
+                                                            baseline=True)
         except WorkerError as exc:   # nothing was started yet
             raise WorkerError("unavailable", exc.message.replace("; worker killed", "")) from None
+        self.file_charge = max(FILE_SIZE_LIMIT, self.largest) + UNMEASURED_FILE_MARGIN
         self.next_at = 0.0
 
-    def _walk(self, max_entries: int, when: str):
+    def _walk(self, max_entries: int, when: str, baseline: bool = False):
         total = entries = 0
         stack = list(self.dirs)
         while stack:
@@ -422,12 +441,16 @@ class _WriteMeter:
                                           f"{_clip_path(entry.path)} {when} ({exc.strerror}); "
                                           "worker killed") from None
                     total += st.st_blocks * 512
+                    if baseline and _stat.S_ISREG(st.st_mode):
+                        # A file that was already here may be larger than
+                        # RLIMIT_FSIZE, and its holes can be filled through
+                        # a shared mapping even after it is deleted.
+                        self.largest = max(self.largest, st.st_size, st.st_blocks * 512)
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
         return total, entries
 
-    @staticmethod
-    def _nameless(pid: int) -> int:
+    def _nameless(self, pid: int) -> int:
         fd_dir = f"/proc/{pid}/fd"
         try:
             fds = os.listdir(fd_dir)
@@ -447,22 +470,27 @@ class _WriteMeter:
         for fd in fds:
             try:
                 st = os.stat(f"{fd_dir}/{fd}")
+            except FileNotFoundError:   # closed in the meantime
+                continue
             except OSError:
+                # Unknown what this descriptor holds: charge it as a full file.
+                total += self.file_charge
                 continue
             if st.st_nlink == 0 and (st.st_mode & 0o170000) == 0o100000:
                 key = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
                 if key not in seen:
                     seen.add(key)
                     total += st.st_blocks * 512
-        return total + _WriteMeter._deleted_mappings(pid, seen)
+        return total + self._deleted_mappings(pid, seen)
 
-    @staticmethod
-    def _deleted_mappings(pid: int, seen: set) -> int:
-        """Shared mappings of files with no name left that the worker no
-        longer holds open (mmap, close, unlink): their pages can still be
-        written. Counted as the file's allocated size where /proc lets this
-        process stat it (as root), otherwise as the mapped length, which
-        bounds what the worker can still write through the mapping."""
+    def _deleted_mappings(self, pid: int, seen: set) -> int:
+        """Deleted files the worker still maps but no longer holds open,
+        shared or private: either kind keeps the file's blocks allocated.
+        Counted once per file, as its allocated size where this process can
+        stat /proc/<pid>/map_files (and the entry is the same file),
+        otherwise as `file_charge`. Lines that can't be parsed are charged
+        too. Only anonymous shared memory ("/dev/zero (deleted)", memory
+        bounded by RLIMIT_AS, not disk) is left out."""
         try:
             with open(f"/proc/{pid}/maps", "rb") as fh:
                 lines = fh.read().splitlines()
@@ -473,32 +501,32 @@ class _WriteMeter:
                 return 0
             raise WorkerError("crash", f"write limit: cannot read the worker's memory map "
                               f"({exc.strerror}); worker killed") from None
-        sizes: Dict[tuple, int] = {}
-        stat_ok: Dict[tuple, int] = {}
+        charges: Dict[Any, int] = {}
         for line in lines:
             if not line.endswith(b" (deleted)"):
                 continue
             parts = line.split(None, 5)
-            if len(parts) < 6 or b"s" not in parts[1] or parts[4] == b"0":
-                continue
-            if parts[5] == b"/dev/zero (deleted)":    # anonymous shared memory
+            if len(parts) == 6 and parts[5] == b"/dev/zero (deleted)":
                 continue
             try:
+                if len(parts) < 6:
+                    raise ValueError
                 start, end = (int(x, 16) for x in parts[0].split(b"-"))
                 major, minor = (int(x, 16) for x in parts[3].split(b":"))
-                key = (major, minor, int(parts[4]))
+                key: Any = (major, minor, int(parts[4]))
             except ValueError:
+                charges[("unparsed", line)] = self.file_charge
                 continue
-            if key in seen:
+            if key in seen or key in charges:
                 continue
-            sizes[key] = sizes.get(key, 0) + (end - start)
-            if key not in stat_ok:
-                try:
-                    st = os.stat(f"/proc/{pid}/map_files/{parts[0].decode()}")
-                    stat_ok[key] = st.st_blocks * 512
-                except OSError:
-                    stat_ok[key] = -1
-        return sum(stat_ok[k] if stat_ok.get(k, -1) >= 0 else v for k, v in sizes.items())
+            charges[key] = self.file_charge
+            try:
+                st = os.stat(f"/proc/{pid}/map_files/{start:x}-{end:x}")
+            except OSError:
+                continue
+            if (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) == key:
+                charges[key] = st.st_blocks * 512
+        return sum(charges.values())
 
     @staticmethod
     def _exiting(pid: int) -> bool:

@@ -475,11 +475,17 @@ class MeterMessageTest(unittest.TestCase):
                 b"7f30-7f40 rw-s 00000000 00:01 77 /dev/zero (deleted)\n"
                 b"7f40-7f50 rw-s 00000000 08:01 555 /tmp/named\n"
                 b"7f50-7f60 rw-s 00000000 08:01 4321 /tmp/held (deleted)\n")
+        meter = isolation._WriteMeter([self.tmp])
         opened = mock.mock_open(read_data=maps)
         with mock.patch("builtins.open", opened), \
                 mock.patch.object(isolation.os, "stat", side_effect=OSError(1, "no")):
-            got = isolation._WriteMeter._deleted_mappings(1, {(8, 1, 4321)})
-        self.assertEqual(got, 0x20)   # two mappings of inode 1234; the rest excluded
+            got = meter._deleted_mappings(1, {(8, 1, 4321)})
+        # F5 remediation (stricter than 0.3.2, which counted 0x20 here, the
+        # mapped length of inode 1234, and skipped the private mapping):
+        # inode 1234 once and the private inode 999, each charged the bound
+        # for a file that can't be measured. /dev/zero, the named file and
+        # the descriptor-held inode 4321 are still excluded.
+        self.assertEqual(got, 2 * meter.file_charge)
 
 
 if __name__ == "__main__":
