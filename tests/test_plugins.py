@@ -294,7 +294,7 @@ class LegacyApiTest(unittest.TestCase):
         from xxagi.agent import available, get
 
         with mock.patch.object(registry, "_entry_points", lambda g: []):
-            self.assertEqual(sorted(available()), ["analyst", "researcher"])
+            self.assertEqual(sorted(available()), ["analyst", "coder", "researcher"])
             self.assertEqual(get("analyst").name, "analyst")
 
 

@@ -115,7 +115,7 @@ class CliValidationTest(TempDirTest):
     def test_unknown_agent(self):
         code, out, err = run_cli("run", "nope", "x")
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("unknown agent 'nope' (available: analyst, researcher)", err)
+        self.assertIn("unknown agent 'nope' (available: analyst, coder, researcher)", err)
 
     def test_empty_names_in_pipe(self):
         for spec in ("researcher,,analyst", ",", "analyst,"):

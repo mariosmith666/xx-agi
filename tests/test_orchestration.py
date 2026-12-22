@@ -420,7 +420,7 @@ class ContractTest(OrchestrationTest):
         code, out, err = run_cli("agents", "--json")
         self.assertEqual(code, 0, err)
         names = [s["name"] for s in json.loads(out)]
-        self.assertEqual(sorted(names), ["analyst", "researcher"])
+        self.assertEqual(sorted(names), ["analyst", "coder", "researcher"])
 
 
 class CliTest(OrchestrationTest):
