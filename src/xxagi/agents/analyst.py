@@ -36,6 +36,9 @@ def _stat(fn: Callable[[List[float]], float], values: List[float]) -> Optional[f
 class Analyst(Agent):
     name = "analyst"
     description = "Summarize text: line/word counts, top terms, numeric stats."
+    role = "analyst"   # descriptive statistics, not proof of a conclusion
+    permissions = ()
+    output_keys = ("lines", "words", "unique_terms", "top_terms", "numbers")
     options = {
         "top": IntOption(10, 0, TOP_MAX, "number of most frequent terms to report (0 disables)"),
     }

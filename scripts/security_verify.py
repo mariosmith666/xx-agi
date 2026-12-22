@@ -33,8 +33,11 @@ import unittest
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SRC = os.path.join(ROOT, "src")
 TESTS = os.path.join(ROOT, "tests")
-MODULES = ("test_sandbox_closure", "test_sandbox_remediation", "test_sandbox_hardening", "test_plugin_security")
-EXPECTED_TESTS = 145         # 22 + 31 + 32 + 60 at the 0.3.2 closure; a change must be deliberate
+MODULES = ("test_sandbox_closure", "test_sandbox_remediation", "test_sandbox_hardening", "test_plugin_security",
+           "test_testrunner")
+# 22 + 31 + 32 + 60 at the 0.3.2 closure (145), + 23 test-runner tests in Stage 0.4;
+# a change must be deliberate
+EXPECTED_TESTS = 168
 MIN_ABI = 4                  # filesystem + TCP-port rules: required enforcement; since 0.3.2
                              # no test needs more (signals are also restricted by seccomp)
 CAP_SYS_RESOURCE = 24

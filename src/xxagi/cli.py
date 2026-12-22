@@ -31,7 +31,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--debug", action="store_true", help="print tracebacks for agent failures")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("agents", help="list available agents and their options")
+    ag = sub.add_parser("agents", help="list available agents and their options")
+    ag.add_argument("--json", action="store_true", help="print each agent's contract as JSON")
     plug = sub.add_parser("plugins", help="list plugins and manage trust (see docs/PLUGINS.md)")
     psub = plug.add_subparsers(dest="pcmd")
     psub.add_parser("list", help="list discovered plugins and their status (default)")
@@ -70,6 +71,16 @@ def _parser() -> argparse.ArgumentParser:
     pipe = sub.add_parser("pipe", help="chain agents; each output feeds the next")
     pipe.add_argument("agents", help="comma-separated agent names, e.g. researcher,analyst")
     common(pipe)
+
+    orch = sub.add_parser("orchestrate", help="run a JSON task plan (see docs/ORCHESTRATION.md)")
+    orch.add_argument("plan", help="plan file, or '-' for stdin")
+    orch.add_argument("--root", default=".", help="search root for file agents")
+    orch.add_argument("--json", action="store_true", help="print the full run record as JSON")
+    orch.add_argument("--record", metavar="FILE",
+                      help="also write the run record to FILE (must not exist)")
+    orch.add_argument("--grant", metavar="PERMS",
+                      help="comma-separated permissions this run grants, or 'none' "
+                           "(default: all; see docs/STAGE_0_4_END_TO_END_WORKFLOWS.md)")
     return p
 
 
@@ -205,6 +216,84 @@ def _run_pipeline(args: argparse.Namespace, reg: Registry, ctx: Context) -> None
         task = result.output
 
 
+def _read_plan(path: str) -> str:
+    if path == "-":
+        text = _read_task(["-"])
+    else:
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read(MAX_INPUT_BYTES + 1)
+        except OSError as exc:
+            raise ConfigError(f"cannot read plan {safe_text(path)!r}: {exc.strerror}") from None
+        if len(data) > MAX_INPUT_BYTES:
+            raise ConfigError(f"plan exceeds {MAX_INPUT_BYTES} bytes")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ConfigError("plan is not UTF-8") from None
+    return text
+
+
+def _write_record(path: str, text: str) -> None:
+    """Write a new file only (O_EXCL), mode 0600: never replace an existing file."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:
+        raise ConfigError(f"record file {safe_text(path)!r} already exists") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+
+
+def _orchestrate(args: argparse.Namespace, reg: Registry) -> int:
+    from .orchestration import CancelToken, Orchestrator, PlanError, load_plan
+    from .orchestration.permissions import parse_grants
+
+    try:
+        grants = parse_grants(args.grant)
+    except ValueError as exc:
+        raise ConfigError(f"invalid --grant: {exc}") from None
+    try:
+        plan = load_plan(_read_plan(args.plan))
+    except PlanError as exc:
+        raise ConfigError(f"invalid plan: {exc}") from None
+    if args.record and os.path.lexists(args.record):
+        raise ConfigError(f"record file {safe_text(args.record)!r} already exists")
+    cancel = CancelToken()
+    try:
+        run = Orchestrator(reg, root=args.root, grants=grants).run(plan, cancel)
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPT
+    record = run.to_json()
+    text = strictjson.dumps(record, indent=2)
+    if args.record:
+        _write_record(args.record, text)
+    if args.json:
+        sys.stdout.write(text + "\n")
+    else:
+        for tid in run.plan.order:
+            t = run.tasks[tid]
+            extra = f" {t.error['category']}: {t.error['message']}" if t.error else ""
+            tries = f" ({len(t.attempts)} attempts)" if len(t.attempts) > 1 else ""
+            print(f"{tid:<16} {t.agent:<12} {t.state}{tries}{safe_text(extra)}", file=sys.stderr)
+        for f in run.findings:
+            if f["severity"] != "info":
+                print(f"xx: critic ({f['severity']}): {f['task']}: {safe_text(f['message'])}",
+                      file=sys.stderr)
+        final = run.final
+        if final is not None and final.result is not None and final.state == "COMPLETED":
+            print(final.result.output)
+    _late_notices(reg, args.debug)
+    if run.state == "COMPLETED":
+        return EXIT_OK
+    if run.error and run.error.get("category") == "invalid_input" and not any(
+            t.attempts for t in run.tasks.values()):
+        print(f"xx: invalid plan: {safe_text(run.error['message'])}", file=sys.stderr)
+        return EXIT_USAGE
+    print(f"xx: run {run.state.lower()}: {safe_text((run.error or {}).get('message', ''))}",
+          file=sys.stderr)
+    return EXIT_ERROR
+
+
 def _error_json(ctx: Optional[Context], kind: str, message: str, agent: Optional[str] = None) -> None:
     # Messages are already clipped at their source; this is only a safety net.
     error = {"type": kind, "agent": agent,
@@ -233,6 +322,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             reg.ensure_all()  # failures become warnings via problems()
         for msg in reg.problems():
             _warn(msg)
+        if args.cmd == "agents" and args.json:
+            from .orchestration.contracts import all_specs
+            _dump(all_specs(reg))
+            _late_notices(reg, args.debug)
+            return EXIT_OK
         if args.cmd == "agents":
             _list_agents(reg)
             _late_notices(reg, args.debug)
@@ -240,6 +334,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.cmd == "plugins":
             _list_plugins(reg)
             return EXIT_OK
+
+        if args.cmd == "orchestrate":
+            return _orchestrate(args, reg)
 
         ctx = Context(root=args.root)
         try:

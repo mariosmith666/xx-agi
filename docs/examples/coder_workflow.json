@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "request": "Fix add() so the calculator tests pass, then summarize the change",
+  "tasks": [
+    {
+      "id": "find",
+      "agent": "researcher",
+      "input": "def add",
+      "accept": {
+        "data_min_items": {
+          "hits": 1
+        }
+      }
+    },
+    {
+      "id": "code",
+      "agent": "coder",
+      "input": "{\"objective\": \"make add() return the sum of its arguments\", \"authorized_files\": [\"calc/__init__.py\"], \"relevant_files\": [\"tests/test_calc.py\"], \"acceptance_criteria\": [\"the unittest suite passes\"], \"test\": {\"framework\": \"unittest\", \"start_dir\": \"tests\", \"timeout\": 60}, \"max_revisions\": 2}",
+      "depends_on": [
+        "find"
+      ],
+      "timeout": 900,
+      "accept": {
+        "ok": true,
+        "files_modified": [
+          "calc/__init__.py"
+        ],
+        "only_files": [
+          "calc/__init__.py"
+        ],
+        "tests_passed": true,
+        "original_unchanged": true
+      }
+    },
+    {
+      "id": "review",
+      "agent": "analyst",
+      "input_from": [
+        "code"
+      ],
+      "depends_on": [
+        "code"
+      ],
+      "accept": {
+        "output_nonempty": true
+      }
+    }
+  ]
+}

@@ -28,6 +28,10 @@ def data_budget() -> int:
 class Researcher(Agent):
     name = "researcher"
     description = "Find lines in local text files that contain every query term."
+    role = "researcher"   # local retrieval only: no internet search
+    permissions = ("read_root",)
+    output_keys = ("hits", "files_scanned", "truncated", "size_capped", "limit", "skipped",
+                   "errors", "errors_total")
     options = {
         "limit": IntOption(50, 1, LIMIT_MAX, "maximum number of matching lines to return"),
         "symlinks": ChoiceOption("skip", ("skip", "inside"),

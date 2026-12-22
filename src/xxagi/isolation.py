@@ -70,7 +70,10 @@ MAX_WRITE_BYTES = 256 * 1024 * 1024   # allocated blocks (st_blocks * 512)
 MAX_WRITE_ENTRIES = 10_000            # new directory entries
 MAX_BASELINE_ENTRIES = 20_000         # larger write_output directories are refused
 WRITE_SAMPLE_INTERVAL = 0.02          # seconds; raised to 2x the walk time
-_BOOTSTRAP = "import sys; sys.path[:0] = sys.argv[1:]; from xxagi.worker import main; main()"
+# The only modules a worker may be started from: the plugin worker and the
+# test-runner worker (Stage 0.4). The command line is never built from input.
+WORKER_MODULES = {"plugin": "xxagi.worker", "testrun": "xxagi.testrunner.worker"}
+_BOOTSTRAP = "import sys; sys.path[:0] = sys.argv[1:]; from {module} import main; main()"
 ERROR_KINDS = ("request", "sandbox", "import", "interface", "init", "agent_error", "exception",
                "contract")
 
@@ -80,7 +83,7 @@ class WorkerError(Exception):
 
     def __init__(self, kind: str, message: str, diagnostics: str = ""):
         super().__init__(message)
-        self.kind = kind  # unavailable | timeout | crash | protocol
+        self.kind = kind  # unavailable | timeout | crash | protocol | cancelled
         self.message = message
         self.diagnostics = diagnostics
 
@@ -121,18 +124,26 @@ def _describe_exit(code: Optional[int]) -> str:
 
 
 def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
-             temp_dir: Optional[str] = None, watch: List[str] = ()) -> WorkerReply:
+             temp_dir: Optional[str] = None, watch: List[str] = (), worker: str = "plugin",
+             cancel: Any = None) -> WorkerReply:
     """Run one worker for `request`. `temp_dir` is created by the caller
     (when the plugin gets temp storage) and is removed here. `watch` lists
-    the worker's writable directories; their total growth is limited."""
+    the worker's writable directories; their total growth is limited.
+    `worker` names an entry of WORKER_MODULES. `cancel`, if given, is any
+    object with a boolean `cancelled` attribute; once it is true the worker
+    is killed and WorkerError("cancelled") raised (checked every 0.1 s)."""
     import json
+
+    if worker not in WORKER_MODULES:
+        raise WorkerError("unavailable", f"unknown worker {worker!r}")
 
     payload = json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(payload) > MAX_REQUEST_BYTES:
         raise WorkerError("unavailable", f"request exceeds {MAX_REQUEST_BYTES} bytes")
     work = tempfile.mkdtemp(prefix="xxagi-worker-")
     cmd = [sys.executable, "-I", "-S", "-B", "-X", "utf8",
-           "-X", f"pycache_prefix={os.path.join(work, 'pycache')}", "-c", _BOOTSTRAP, *import_path]
+           "-X", f"pycache_prefix={os.path.join(work, 'pycache')}",
+           "-c", _BOOTSTRAP.format(module=WORKER_MODULES[worker]), *import_path]
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "HOME": temp_dir or work,
            "TMPDIR": temp_dir or work}
     proc: Optional[subprocess.Popen] = None
@@ -162,7 +173,9 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
         sel.register(proc.stdin, selectors.EVENT_WRITE, "in")
         view = memoryview(payload)
         open_reads = 2
+        poll = 1.0 if cancel is None else 0.1
         while open_reads:
+            _check_cancel(cancel, proc, err, dropped)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _kill(proc)
@@ -175,9 +188,9 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
                     except WorkerError as exc:
                         _kill(proc)
                         raise WorkerError(exc.kind, exc.message, _diag(err, dropped)) from None
-                wait = min(remaining, 1.0, max(meter.next_at - time.monotonic(), 0.0))
+                wait = min(remaining, poll, max(meter.next_at - time.monotonic(), 0.0))
             else:
-                wait = min(remaining, 1.0)
+                wait = min(remaining, poll)
             for key, _ in sel.select(wait):
                 if key.data == "in":
                     try:
@@ -209,9 +222,12 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
         # Both pipes are closed, but the worker may still be running (it can
         # close them itself): keep sampling until it has exited.
         while True:
+            _check_cancel(cancel, proc, err, dropped)
             remaining = deadline - time.monotonic()
             wait = max(remaining, 0.1) if meter is None else \
                 min(max(remaining, 0.0), max(meter.next_at - time.monotonic(), 0.0))
+            if cancel is not None:
+                wait = min(wait, 0.1)
             try:
                 code = proc.wait(timeout=max(wait, 0.001))
                 break
@@ -260,6 +276,12 @@ def exchange(request: Dict[str, Any], *, timeout: float, import_path: List[str],
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _check_cancel(cancel: Any, proc: subprocess.Popen, err: bytearray, dropped: int) -> None:
+    if cancel is not None and getattr(cancel, "cancelled", False):
+        _kill(proc)
+        raise WorkerError("cancelled", "cancelled; worker killed", _diag(err, dropped))
 
 
 def _remove_tree(path: str) -> bool:

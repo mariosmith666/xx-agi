@@ -9,20 +9,31 @@ author (Claude), never independently, unless stated otherwise.
 
 ## Current position
 
-- **Stage:** 0.3.2 closure. Its security gate passed within the tested
-  scope, as a self-audit (see the final report). Stage 0.4 is next.
-- **Branch:** `stage-0.3.2-security-verification`, from
-  `stage-0.3.2-security-hardening` at `85efcf7`.
-- **Exact next action:** Stage 0.4 integration (orchestration engine, task
-  state machine, agent contracts), on a new branch
-  `stage-0.4-integration` based on this one.
+- **Stage:** 0.4. The engineering foundation (sandboxed test runner,
+  Coder, providers, orchestration integration, workflows 1–7) is TESTED,
+  and meets the acceptance gate by self-assessment. Status: VERIFICATION
+  PENDING (independent review). Model-backed Coder capability is BLOCKED:
+  no credentials, and no paid calls authorized. See
+  [STAGE_0_4_COMPLETION_REPORT.md](STAGE_0_4_COMPLETION_REPORT.md).
+- **Branch:** `stage-0.4-integration`, based on
+  `stage-0.3.2-security-verification` (`d10bb15`, draft PR #5). Draft PR #6.
+- **Exact next action:**
+  1. The owner's decisions:
+     - F5 ([STAGE_0_3_2_F5_ASSESSMENT.md](STAGE_0_3_2_F5_ASSESSMENT.md)):
+       the residual is larger than the closure report states;
+     - credentials and authorization for a real provider;
+     - review of PRs #2–#6.
+  2. An independent review of Stage 0.4.
+  3. Then Stage 0.5. Its request understanding and planning should
+     produce the plan format of `orchestration/plan.py` and Coder task
+     objects.
 
 ## Stage status
 
 | Stage | Status | Report |
 |---|---|---|
 | 0.3.2 Security verification and closure | TESTED; gate passed within the tested scope; VERIFICATION PENDING (independent review) | [STAGE_0_3_2_SECURITY_FINAL_REPORT.md](STAGE_0_3_2_SECURITY_FINAL_REPORT.md) |
-| 0.4 Integration and architecture | NOT STARTED | — |
+| 0.4 Integration and architecture | TESTED; gate met (self-assessed); VERIFICATION PENDING. Real-model Coder: BLOCKED (no credentials) | [STAGE_0_4_COMPLETION_REPORT.md](STAGE_0_4_COMPLETION_REPORT.md) |
 | 0.5 Intelligence foundations | NOT STARTED | — |
 | 0.6 Knowledge and memory | NOT STARTED | — |
 | 0.7 ModelLab | NOT STARTED | — |
@@ -79,12 +90,58 @@ author (Claude), never independently, unless stated otherwise.
 - **Docs:** SECURITY_MODEL, PLUGINS, ARCHITECTURE and README updated;
   final report written.
 
+### Stage 0.4 (partial)
+- **New package `src/xxagi/orchestration`:**
+  - plan validation (strict JSON, DAG);
+  - a 10-state machine with a transition table;
+  - the engine: sequential execution, timeouts, bounded retries,
+    cancellation, events, run record;
+  - deterministic acceptance checks;
+  - an advisory critic;
+  - agent contracts.
+- **CLI:** `xx orchestrate`, `xx agents --json`.
+- **Tests:** `tests/test_orchestration.py` (29 tests), covering workflows
+  1, 2, 4 and 6–10, plus a sandboxed plugin run through the engine.
+- **Docs:** ORCHESTRATION.md, the Stage 0.4 report, and an example plan.
+
+### Stage 0.4 (completion)
+- **Sandboxed test runner** (`src/xxagi/testrunner/`):
+  - validated requests;
+  - disposable workspace copies;
+  - the same worker sandbox as plugins, failing closed;
+  - unittest and syntax-check frameworks only;
+  - client interface: submit, id, status, result, cancel.
+- **Providers** (`src/xxagi/providers.py`):
+  - mock and unavailable providers;
+  - an Anthropic adapter, unverified.
+- **Coder agent** (`agents/coder.py`):
+  - validated task and plan;
+  - edits to authorized files in a copy;
+  - test runner, bounded revision, structured report;
+  - patch output.
+- **Orchestration:**
+  - role permissions enforced before dispatch (`--grant`);
+  - engine-stamped messages;
+  - change and test acceptance criteria.
+- **Tests:**
+  - `test_testrunner.py` (23 tests, added to the security gate: 168);
+  - `test_coder.py` (26 tests, workflows 1–7).
+- **F5 assessment:** a separate document and probe script. The closure
+  report is unchanged.
+
 ## Test results (latest)
 
 | Date | Commit | Run | Result |
 |---|---|---|---|
 | 2026-12-21 | closure (this branch) | `scripts/release_check.sh` with python3.9 to 3.13 | PASS. 384 tests × 3 runs per interpreter, 1 root-only skip each |
 | 2026-12-21 | closure | `security_verify.py run`: root (3.13); `nobody` (3.12, 3.13) | 145/145, 0 skipped |
+| 2026-12-21 | 0.4 branch | full suite, root, 3.13 | 413 tests, OK, 1 skip (`test_real_chmod_000`) |
+| 2026-12-21 | 0.4 branch | `security_verify.py run`, root | 145/145, 0 skipped |
+| 2026-12-21 | 0.4 branch | `scripts/release_check.sh` with python3.9 to 3.13 | PASS. 413 tests × 3 runs per interpreter, 1 root-only skip each; security modules OK; 140 smoke checks ok |
+
+| 2026-12-22 | 0.4 completion (final tree) | `scripts/release_check.sh` with python3.9 to 3.13 | PASS. 462 tests × 3 runs per interpreter, 1 root-only skip each; 9 modules run separately OK; 140 smoke checks ok |
+| 2026-12-22 | 0.4 completion (final tree) | `security_verify.py run`: root (3.13); `nobody` (3.12, 3.13) | 168/168, 0 skipped |
+| 2026-12-22 | 0.4 completion (final tree) | full suite as `nobody` (3.12, 3.13) | 462 tests OK, 0 skipped |
 
 ## Known failures
 
@@ -100,6 +157,19 @@ None.
 - **Keep the write limit sampled.** A real quota needs filesystem project
   quotas or a size-limited mount, which is a deployment decision for the
   owner.
+- **0.4: run tasks sequentially.** The registry and the plugin state file
+  are not thread-safe.
+- **0.4: abandon, don't kill, timed-out built-in attempts.** A Python
+  thread can't be killed safely; plugins are still killed by their
+  worker.
+- **0.4: no Coder until project code can run in a sandbox.** Rule 2.5
+  takes precedence over workflow coverage. Resolved: tests run in-process
+  in a second worker entry point under the same sandbox, because seccomp
+  forbids process creation.
+- **0.4: the Coder returns a patch and never writes the project.**
+  Applying it is a separate, reviewed step.
+- **0.4: no pytest or type checkers in the runner.** They are not in the
+  standard library, and running them would widen the sandbox's read set.
 
 ## Dependency changes
 
@@ -108,8 +178,13 @@ None. The project is still standard library only.
 ## Open security items
 
 - An independent review is needed for every stage.
-- F5's residual risk (non-root, data written before unlink outside any
-  mapping) needs the owner's decision.
+- F5's residual risk needs the owner's decision. The Stage 0.4
+  measurements show it is larger than the closure report states:
+  - 3.6 GiB went unseen as non-root;
+  - private mappings are uncounted even as root;
+  - it applies to the test runner too.
+
+  See [STAGE_0_3_2_F5_ASSESSMENT.md](STAGE_0_3_2_F5_ASSESSMENT.md).
 - Not tested:
   - architectures other than x86_64;
   - real kernels with Landlock ABI 4/5;
