@@ -108,12 +108,17 @@ is tested with Landlock reported missing (`FailClosedTest`).
 **Overshoot of the sampled write limit:**
 - **Named files:** a fast writer overshoots by what it writes between
   samples (§6.3 of the 0.3.2 report).
-- **Files unlinked while still mapped:** under-counted (non-root, shared)
-  or not counted (private mappings).
-- **Bound:** the timeout and the disk. See
-  [STAGE_0_3_2_F5_ASSESSMENT.md](STAGE_0_3_2_F5_ASSESSMENT.md). That
-  residual applies to the test runner too, and the owner has not decided
-  on it yet.
+- **Deleted files** (F5 remediation): counted while the worker maps them,
+  shared or private. Where they can't be measured they are charged their
+  maximum size, 65 MiB each. Holders the meter can't see (descriptors in
+  flight, Landlock domains) and `fallocate` past the file size are denied
+  by seccomp. This applies to the runner and plugins alike: both use
+  `isolation._WriteMeter` and `sandbox._seccomp_program`.
+- **Conservative cost:** as non-root, code under test that keeps four or
+  more deleted files mapped is stopped with `resource_limit`, even when
+  they are small.
+- **Details:**
+  [STAGE_0_3_2_F5_REMEDIATION_REPORT.md](STAGE_0_3_2_F5_REMEDIATION_REPORT.md).
 
 ## Output and results
 
