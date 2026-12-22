@@ -47,6 +47,7 @@ now denied too. Details are in
 | Signal other processes | No | Denied on every Landlock ABI (0.3.2): seccomp allows `kill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo` only with the worker's own PID as target, denies `tkill` and the pidfd calls, and denies SIGIO/SIGURG ownership changes. Landlock ABI ≥ 6 scoping applies in addition. Since the closure, also no kernel-generated signal through another process's limits (`prlimit64` below) | Yes |
 | Change other processes: resource limits, scheduling, CPU affinity, nice and I/O priority, debugging | No | Denied (0.3.2 closure): seccomp allows `prlimit64`, `sched_setparam`, `sched_setscheduler`, `sched_setaffinity`, `sched_setattr`, `setpriority` and `ioprio_set` only on PID 0 or the worker's PID (single-process forms only); `ptrace`, `process_vm_readv`/`writev`, `kcmp`, `migrate_pages`, `move_pages`, `perf_event_open`, `process_madvise`, `process_mrelease` always denied. Reading another process's scheduling settings (`getpriority`, `sched_get*`) is still allowed | Yes, for processes of the same user |
 | System V IPC, POSIX message queues, keyrings | n/a | Denied by seccomp (0.3.2 closure): these objects are shared by every process of the user or system and Landlock doesn't mediate them | Yes |
+| Hold storage out of the write limit's sight: pass descriptors (`sendmsg`, `sendmmsg`), new Landlock rulesets or domains, `fallocate` past the file size | n/a | Denied by seccomp (F5 remediation): `sendmsg`/`sendmmsg` and the three Landlock calls with EACCES; `fallocate` with any mode but 0 with EOPNOTSUPP. Sending with `send`/`sendto` and receiving are unaffected | Yes |
 | Capabilities (as root) | n/a | All dropped (bounding, ambient, effective, permitted, inheritable) and verified | All dropped on x86_64; kept elsewhere |
 | See environment variables | n/a | Only `PATH`, `LC_ALL`, `HOME`, `TMPDIR` | Same (the environment is replaced in either case) |
 | Affect the CLI process (monkeypatching, stdout, exit status) | n/a (it *is* the CLI) | No: separate process, JSON protocol, re-validated in the parent | No (process separation doesn't depend on Landlock) |
@@ -278,7 +279,7 @@ error document. Exit codes are unchanged.
 | Open files | 64 | `RLIMIT_NOFILE` |
 | Core dumps | 0 | `RLIMIT_CORE` |
 | File size | 64 MiB per file with `temp_storage` or `write_output`, 0 otherwise. This is a per-file limit, not a total | `RLIMIT_FSIZE` |
-| Total writes (0.3.2) | Growth of the writable directories over their state at start, plus regular files the worker holds open with no name (unlinked, `O_TMPFILE`, memfd): ≤ 256 MiB of allocated blocks and ≤ 10,000 new entries. Since the closure, also shared mappings of deleted files. **Sampled, not a quota**: checked every 20 ms (or twice the walk time, if longer) from start until the worker process has exited, whether or not it still has its pipes open, and once after it exits, and the worker is killed when a sample is over. It can write more between samples: up to 343 MiB measured with a fast writer (§6.3). A `write_output` directory with more than 20,000 entries is refused | `isolation._WriteMeter` |
+| Total writes (0.3.2) | Growth of the writable directories over their state at start, plus regular files the worker holds open with no name (unlinked, `O_TMPFILE`, memfd): ≤ 256 MiB of allocated blocks and ≤ 10,000 new entries. Deleted files the worker still maps (shared or private) count too (F5 remediation): measured through `/proc/<pid>/map_files` where it can be stat'ed (root), otherwise charged 65 MiB each (`RLIMIT_FSIZE` + 1 MiB, or more if a larger file was already in a writable directory). Each file counts once. **Sampled, not a quota**: checked every 20 ms (or twice the walk time, if longer) from start until the worker process has exited, whether or not it still has its pipes open, and once after it exits, and the worker is killed when a sample is over. It can write more between samples: up to 343 MiB measured with a fast writer (§6.3). A `write_output` directory with more than 20,000 entries is refused | `isolation._WriteMeter` |
 | New processes | Denied by seccomp for every UID (threads allowed). `RLIMIT_NPROC=0` only where seccomp is unavailable (ignored for root, and blocks threads) | `sandbox._seccomp_program`, `RLIMIT_NPROC` |
 | Raising any hard limit | Impossible: `CAP_SYS_RESOURCE` is dropped with every other capability, also for UID 0 | `sandbox.drop_capabilities` |
 | Request (task + options) | 48 MiB | `worker.MAX_REQUEST_BYTES` |
@@ -478,12 +479,15 @@ The comparison and the probes that motivated it are in
   deleted). Measured on the test machine (page-cache writes): up to
   343 MiB before the kill. Deleting pre-existing files in the output
   directory offsets growth. memfd and `O_TMPFILE` files count toward the
-  limit even though they are memory or never get a name. For a shared
-  mapping of a deleted file, a non-root CLI counts the mapped length, not
-  the file's size: data written to such a file before it was unlinked,
-  outside any mapping, and never seen by a sample while it had a name,
-  isn't counted. It is also bounded by `RLIMIT_AS` and freed when the
-  worker exits.
+  limit even though they are memory or never get a name. A deleted file
+  held only by a mapping is charged its maximum possible size where the
+  CLI can't measure it (non-root): four such files, however small, reach
+  the limit and the worker is killed. Libraries replaced on disk while a
+  worker runs would count the same way. The charge assumes that a file's
+  allocated blocks don't exceed its size plus 1 MiB of metadata, which
+  holds on ext4 (tested) and is unverified on copy-on-write or
+  compressed file systems. See
+  [STAGE_0_3_2_F5_REMEDIATION_REPORT.md](STAGE_0_3_2_F5_REMEDIATION_REPORT.md).
 - **Signals and other processes:** the signal-sending calls and the calls
   that change another process by PID (above) are filtered by target, and
   only on Linux x86_64. Signals the kernel itself generates for the
@@ -569,6 +573,7 @@ and XX-AGI itself.
 | Shared System V IPC, POSIX message queues, keyrings | Data shared with other processes of the user, not mediated by Landlock | **Closed in the 0.3.2 closure**: denied |
 | Writes after the worker closes its pipes (0.3.2, F2) | No sampling until exit: 19.9 GiB written against the 256 MiB limit in 8 s | **Closed in the 0.3.2 closure**: sampled until the process exits; overshoot as for any fast writer |
 | Shared mappings of deleted files (0.3.2, F5) | 1.5 GB written through mappings, unseen by the meter | **Reduced in the 0.3.2 closure**: counted from `/proc/<pid>/maps`; mapped length as non-root |
+| F5 residual and hidden holders (F5 remediation) | Deleted files kept by small shared mappings (non-root: 1.8 GiB measured), private mappings (600 MiB, root and non-root), descriptors in flight (600 MiB), Landlock domains (2.4 GiB), `fallocate` KEEP_SIZE (2 GiB in one call) | **Remediated** (verification pending): every mapped deleted file counted (conservative charge where unmeasurable); the other holders denied by seccomp. The limit is still sampled, not a quota |
 | Deep directory trees (0.3.2, F4) | Cleanup failed (temp storage leaked) on Python ≤ 3.12; measuring errors were blamed on the plugin | **Closed in the 0.3.2 closure**: iterative descriptor-relative removal; unmeasurable trees fail the run as `crash` |
 | Parent memory parsing a hostile reply | 0.3: up to 491 MB and 12.5 s (measured from the receive buffer). 0.3.1: every measured hostile 64 MiB reply is rejected before parsing, with a peak of at most 251 MB and 2.1 s (4.1 M strings followed by integers), and 134–201 MB for the others. The floor is about 2 × 64 MiB (received bytes + decoded text) | Reduced; a streaming parser was rejected (much slower for valid replies, or a dependency) |
 | Wide characters in an accepted reply (0.3.1) | One astral character made a 64 MiB reply decode to UCS-4 text: 537 MB peak (8.0×) for a reply 0.3.1 accepted | **Reduced in 0.3.2**: text budget before decoding. That reply is now rejected at 67 MB; accepted replies measured at ≤ 319 MB with `tracemalloc` (a 64 MiB ASCII reply with one `\u4e00` escape; 268 MB for the largest accepted reply with an emoji). Not a strict ceiling |

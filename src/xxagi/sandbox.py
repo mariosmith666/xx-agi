@@ -132,6 +132,12 @@ def _handled_fs(abi: int) -> int:
 
 
 # ------------------------------------------------------------------ rlimits
+# Largest file a worker may write (RLIMIT_FSIZE). The parent's write meter
+# relies on it: with fallocate limited to mode 0 (see the seccomp filter),
+# no file the worker creates can hold more data blocks than this.
+FILE_SIZE_LIMIT = 64 * 1024 * 1024
+
+
 def apply_rlimits(cpu_seconds: int, memory_bytes: int, allow_file_writes: bool,
                   nproc_fallback: bool = True) -> Dict[str, Any]:
     import resource
@@ -146,12 +152,12 @@ def apply_rlimits(cpu_seconds: int, memory_bytes: int, allow_file_writes: bool,
     lower(resource.RLIMIT_AS, memory_bytes)
     lower(resource.RLIMIT_NOFILE, 64)
     lower(resource.RLIMIT_CORE, 0)
-    lower(resource.RLIMIT_FSIZE, 64 * 1024 * 1024 if allow_file_writes else 0)
+    lower(resource.RLIMIT_FSIZE, FILE_SIZE_LIMIT if allow_file_writes else 0)
     nproc = nproc_fallback and hasattr(resource, "RLIMIT_NPROC")
     if nproc:
         lower(resource.RLIMIT_NPROC, 0)
     return {"cpu_seconds": cpu_seconds, "memory_bytes": memory_bytes, "open_files": 64,
-            "file_size_bytes": 64 * 1024 * 1024 if allow_file_writes else 0,
+            "file_size_bytes": FILE_SIZE_LIMIT if allow_file_writes else 0,
             "nproc_zero": nproc, "nproc_applies": nproc and os.geteuid() != 0}
 
 
@@ -376,10 +382,19 @@ _NR = {"ioctl": 16, "accept": 43, "socket": 41, "listen": 50, "socketpair": 53, 
        "shmdt": 67, "msgget": 68, "msgsnd": 69, "msgrcv": 70, "msgctl": 71, "semtimedop": 220,
        "mq_open": 240, "mq_unlink": 241, "mq_timedsend": 242, "mq_timedreceive": 243,
        "mq_notify": 244, "mq_getsetattr": 245, "add_key": 248, "request_key": 249,
-       "keyctl": 250}
+       "keyctl": 250,
+       # F5 remediation: ways to keep a deleted file's blocks allocated that
+       # neither /proc/<pid>/fd nor /proc/<pid>/maps shows: a descriptor in
+       # flight in a socket (SCM_RIGHTS, only sent with sendmsg/sendmmsg),
+       # and Landlock rules, whose rulesets and domains hold the inode.
+       # fallocate is checked by mode: FALLOC_FL_KEEP_SIZE allocates blocks
+       # past the end of a file, which RLIMIT_FSIZE doesn't limit.
+       "sendmsg": 46, "sendmmsg": 307, "landlock_create_ruleset": 444,
+       "landlock_add_rule": 445, "landlock_restrict_self": 446, "fallocate": 285}
 # Always denied: other-process access (also refused by Landlock's ptrace
 # scoping; denied here too so the rule doesn't depend on it), process
-# creation, io_uring, and the shared IPC and keyring objects.
+# creation, io_uring, the shared IPC and keyring objects, and (F5
+# remediation) descriptor passing and new Landlock rulesets.
 _ALWAYS_DENIED = ("listen", "accept", "accept4", "io_uring_setup", "io_uring_enter",
                   "io_uring_register", "fork", "vfork", "unshare", "setns", "tkill",
                   "pidfd_open", "pidfd_send_signal", "pidfd_getfd", "ptrace",
@@ -388,7 +403,8 @@ _ALWAYS_DENIED = ("listen", "accept", "accept4", "io_uring_setup", "io_uring_ent
                   "shmget", "shmat", "shmctl", "semget", "semop", "semctl", "shmdt", "msgget",
                   "msgsnd", "msgrcv", "msgctl", "semtimedop", "mq_open", "mq_unlink",
                   "mq_timedsend", "mq_timedreceive", "mq_notify", "mq_getsetattr", "add_key",
-                  "request_key", "keyctl")
+                  "request_key", "keyctl", "sendmsg", "sendmmsg", "landlock_create_ruleset",
+                  "landlock_add_rule", "landlock_restrict_self")
 # Allowed only when argument 0 (a pid) is 0 (the caller) or the worker's pid.
 _SELF_OR_ZERO_ARG0 = ("prlimit64", "sched_setparam", "sched_setscheduler", "sched_setaffinity",
                       "sched_setattr")
@@ -401,7 +417,7 @@ _CLONE_THREAD = 0x00010000
 _CLONE_NEW_MASK = 0x7E020000
 _F_SETOWN, _F_SETSIG, _F_SETOWN_EX = 8, 10, 15
 _FIOSETOWN, _SIOCSPGRP, _TIOCSPGRP = 0x8901, 0x8902, 0x5410
-_EACCES, _ENOSYS = 13, 38
+_EACCES, _ENOSYS, _EOPNOTSUPP = 13, 38, 95
 _RET_ALLOW, _RET_ERRNO = 0x7FFF0000, 0x00050000
 _LD_W_ABS, _JEQ, _JGE, _JSET, _AND, _RET = 0x20, 0x15, 0x35, 0x45, 0x54, 0x06
 _PR_GET_SECCOMP, _SYS_SECCOMP, _SECCOMP_SET_MODE_FILTER, _SECCOMP_FILTER_FLAG_TSYNC = 21, 317, 1, 1
@@ -450,7 +466,11 @@ def _seccomp_program(allow_tcp: bool, self_pid: int) -> List[Tuple[int, int, int
         `move_pages`, `perf_event_open`, `process_madvise` and
         `process_mrelease` always;
       * objects shared with other processes and not mediated by Landlock:
-        System V IPC, POSIX message queues and the keyring calls.
+        System V IPC, POSIX message queues and the keyring calls;
+      * hidden storage (F5 remediation): `sendmsg` and `sendmmsg` (no
+        descriptor passing), the three Landlock calls (no new rulesets
+        after the sandbox's own), and `fallocate` with any mode but 0
+        (EOPNOTSUPP: KEEP_SIZE and the range modes bypass RLIMIT_FSIZE).
     A thread id other than `self_pid` counts as another process: the
     worker's extra threads can change their own settings only with pid 0.
     Everything else is allowed; Landlock and the capability drop still apply.
@@ -484,7 +504,11 @@ def _seccomp_program(allow_tcp: bool, self_pid: int) -> List[Tuple[int, int, int
         (_JEQ, "own_arg0", 0, n["rt_tgsigqueueinfo"]),
         (_JEQ, "fcntl", 0, n["fcntl"]),
         (_JEQ, "ioctl", 0, n["ioctl"]),
+        (_JEQ, "fallocate", 0, n["fallocate"]),
         (_RET, 0, 0, _RET_ALLOW),
+        ("fallocate",),
+        (_LD_W_ABS, 0, 0, _OFF_ARG[1]),            # mode: only plain allocation (0)
+        (_JEQ, allow, "eopnotsupp", 0),
         ("clone",),
         (_LD_W_ABS, 0, 0, _OFF_ARG[0]),
         (_JSET, deny, 0, _CLONE_NEW_MASK),         # no namespaces, even for threads
@@ -543,6 +567,7 @@ def _seccomp_program(allow_tcp: bool, self_pid: int) -> List[Tuple[int, int, int
         ("allow",), (_RET, 0, 0, _RET_ALLOW),
         ("deny",), (_RET, 0, 0, _RET_ERRNO | _EACCES),
         ("enosys",), (_RET, 0, 0, _RET_ERRNO | _ENOSYS),
+        ("eopnotsupp",), (_RET, 0, 0, _RET_ERRNO | _EOPNOTSUPP),
     ]
     labels: Dict[str, int] = {}
     code: List[tuple] = []
@@ -588,4 +613,5 @@ def apply_seccomp(allow_tcp: bool) -> Dict[str, Any]:
         raise _err("seccomp(SET_MODE_FILTER)")
     return {"seccomp": True, "seccomp_tcp": allow_tcp, "signals_self_only": True,
             "other_processes_unchangeable": True, "shared_ipc_denied": True,
-            "namespaces_denied": True, "listen_denied": True}
+            "namespaces_denied": True, "listen_denied": True, "fd_passing_denied": True,
+            "landlock_calls_denied": True, "fallocate_mode0_only": True}

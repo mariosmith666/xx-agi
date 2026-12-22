@@ -116,6 +116,12 @@ All seven pass, as automated tests (details:
   checkers.
 - **Coder output:** returns a patch, which is not applied automatically.
   Edits are text search-and-replace or create only.
+- **Note added by the F5 remediation (branch `security-f5-remediation`):**
+  the F5 residual below is remediated for the runner too. Deleted
+  mapped files are counted, and the hidden holders are denied. The limit
+  is still sampled. See
+  [STAGE_0_3_2_F5_REMEDIATION_REPORT.md](STAGE_0_3_2_F5_REMEDIATION_REPORT.md).
+  The text below is as written at Stage 0.4 completion.
 - **Sampled write limit (not a quota).** Overshoot:
   - between samples, for named files;
   - for unlinked mapped files: **the F5 residual applies to the test
