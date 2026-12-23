@@ -1,7 +1,10 @@
 # Experiment: size-limited tmpfs containment (design)
 
-**Status: EXPERIMENTAL design. PLANNED prototype. Not integrated into the
-production sandbox, and no production security guarantee is claimed.**
+**Status: EXPERIMENTAL design.** The prototype was built after this design
+was committed (`9e701d9`); results are in
+[EXPERIMENT_TMPFS_CONTAINMENT_FINDINGS.md](EXPERIMENT_TMPFS_CONTAINMENT_FINDINGS.md).
+Not integrated into the production sandbox, and no production security
+guarantee is claimed.
 
 | Item | Value |
 |---|---|
@@ -172,7 +175,7 @@ prototype only reports.
    files. Diagnostics must go through `/proc/<pid>/root`, which exists
    only while the worker lives.
 
-## 7. Prototype scope and tests (to be built next on this branch)
+## 7. Prototype scope and tests
 
 **In scope:** the launcher, `box.py`, and tests under
 `experimental/tmpfs_containment/`. They are run directly, not by the
