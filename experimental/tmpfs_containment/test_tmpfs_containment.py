@@ -258,5 +258,62 @@ class CompositionTest(RemediationTest):
         self.assertNotIn("write limit", err)
 
 
+THREAD_EXIT = r"""
+import ctypes, mmap, os, threading, time
+
+class Plugin(Agent):
+    name = "probe"
+    description = "review finding F-1 under containment"
+    def run(self, task, ctx):
+        def holder():
+            keep, held, error = [], 0, None
+            try:
+                for i in range(8):
+                    p = os.path.join(ctx.temp_dir, "h%d" % i)
+                    fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
+                    for _ in range(60):
+                        os.write(fd, b"x" * (1 << 20))
+                        held += 1
+                    keep.append(mmap.mmap(fd, 4096, mmap.MAP_PRIVATE, mmap.PROT_READ))
+                    os.close(fd)
+                    os.unlink(p)
+            except OSError as exc:
+                error = exc.strerror
+            os.write(2, ("HELD_MIB=%d ERROR=%s\n" % (held, error)).encode())
+            time.sleep(30)
+        threading.Thread(target=holder).start()
+        time.sleep(0.3)
+        ctypes.CDLL(None).syscall(60, 0)   # SYS_exit: only the main thread ends
+"""
+
+
+@unittest.skipUnless(AVAILABLE and HAS_SANDBOX, "needs containment and the production sandbox")
+class ReviewF1Test(RemediationTest):
+    """14: review finding F-1 (main thread exits, another thread holds deleted
+    files; the meter, reading /proc/<pid>/maps and fd, sees nothing). On d1bf01e
+    the meter alone lets 480 MiB be held until the timeout. Under containment
+    the kernel stops it at the tmpfs size."""
+
+    def test_14_thread_exit_bounded_by_tmpfs(self):
+        real = subprocess.Popen
+
+        def popen(cmd, *a, **kw):
+            if "-c" in cmd and any("xxagi.worker" in str(x) for x in cmd):
+                cmd = box.wrap(cmd, kw["env"]["TMPDIR"], SIZE, 10000)
+            return real(cmd, *a, **kw)
+        caps = ("temp_storage",)
+        self.make(caps=caps, source=THREAD_EXIT)
+        self.approve(caps=caps, timeout=5)
+        with mock.patch.object(isolation.subprocess, "Popen", popen):
+            code, out, err = self.cli("--debug", "run", "probe", "x", "--root", self.root)
+        self.assertNotEqual(code, 0)
+        self.assertIn("timeout", err)              # the meter still sees nothing (F-1)
+        line = [l for l in err.splitlines() if "HELD_MIB=" in l]
+        self.assertEqual(len(line), 1, err)
+        held = int(line[0].split("HELD_MIB=")[1].split()[0])
+        self.assertLessEqual(held, 256)            # but the kernel stopped it
+        self.assertIn("No space left on device", line[0])
+
+
 if __name__ == "__main__":
     unittest.main()

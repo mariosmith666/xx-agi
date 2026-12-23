@@ -62,7 +62,7 @@ descriptors in flight, and Landlock domains. So is
 python3 -m unittest discover -s experimental/tmpfs_containment -v
 ```
 
-**Result:** 13 tests, all OK, 0 skipped, in every configuration above.
+**Result:** 14 tests, all OK, 0 skipped, in every configuration above.
 After the runs, no `xxagi-tmpfs-*` or `xxagi-worker-*` directories were
 left, and `Shmem` was back to its baseline of 17 MB.
 
@@ -83,6 +83,7 @@ left, and `Shmem` was back to its baseline of 17 MB.
 | 11 | Launcher under the production seccomp filter | Exit 70, "unshare: Permission denied", payload not run |
 | 12 | Bad arguments: relative, symlink, non-empty, missing, foreign owner (root only), sizes, inodes, non-numbers | All refused with exit 70; payload not run |
 | 13 | The real plugin worker inside containment (the test wraps the worker's command; production code unchanged) | The hostile plugin's 400 MiB write stopped at the tmpfs limit with ENOSPC; its `temp_dir` was the 256 MiB tmpfs; the worker's own sandbox (Landlock, seccomp, capability drop, `RLIMIT_FSIZE` per file) still applied. **The unchanged meter didn't notice anything:** it watches the host directory, which stayed empty |
+| 14 | Review finding F-1: the main thread exits (`SYS_exit`) while another thread holds 8 × 60 MiB deleted files | The meter still sees nothing; the run ends only at the timeout. **The kernel stopped the writes at the tmpfs size** (≤ 256 MiB held, ENOSPC). Without containment, on `d1bf01e`, 480 MiB was held, as root and as `nobody` (§5) |
 
 **Pre-design probes** (scratch scripts, not committed; see design §2):
 - With root identity-mapped (`0 → 0`), `umount` and a new 8 GiB mount
@@ -144,3 +145,31 @@ left, and `Shmem` was back to its baseline of 17 MB.
      fail-closed behaviour there.
 - **Independent review first**, of both this experiment and PR #7.
 - **No merge, no release.** This branch is an experiment.
+
+## 5. Review finding F-1 (added after the second review)
+
+A separate-context second review of PR #7 by the same AI system (not
+independent) reported finding F-1. The meter reads only the main thread's
+`/proc/<pid>/maps` and `/proc/<pid>/fd`. Once the main thread exits while
+another thread keeps running, both are empty, and `_exiting` excuses
+read errors.
+
+**Confirmed here in the real sandbox** on `d1bf01e` (scratch probe, not
+committed), as root and as `nobody`:
+- a plugin whose main thread exits while a second thread held
+  8 × 60 MiB deleted files (mapping or descriptor) kept **480 MiB**,
+  against the 256 MiB limit;
+- the meter never fired, and the worker was ended only by the timeout
+  (12.3 s).
+
+A control run, where the main thread stays alive, was killed by the
+meter in 0.8 s.
+
+**Consequences:**
+- F5 remediation (PR #7) is incomplete. It must not be called closed.
+- The fix belongs on a separate branch: measure every thread under
+  `/proc/<pid>/task/*`, and stop treating "main thread exited" as
+  "process exiting".
+- Test 14 shows the tmpfs boundary holds regardless, because the kernel
+  counts pages, not threads. That is evidence for this experiment's
+  thesis, not a fix for production, which does not use containment.
