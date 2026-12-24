@@ -1,5 +1,17 @@
 # F5 remediation report: deleted files and the write limit
 
+> **Correction, 2026-12-24 (F-1 remediation, branch
+> `security-f1-thread-aware-meter`).** This report overstates its coverage.
+> A second review found F-1: the meter described here reads only the main
+> thread's `/proc/<pid>/fd` and `/proc/<pid>/maps`. When the main thread
+> exits while another thread keeps running, both are empty, so every
+> deleted file held by descriptor or mapping went unseen. 480 MiB was held
+> against the 256 MiB limit until the timeout, as root and as `nobody`. A
+> thread without `CLONE_FILES` (F-2) hid its descriptors the same way.
+> "Closes every tested way" below is true only of the single-threaded
+> holders it tested. The text below is left as written; see
+> [SECURITY_F1_THREAD_AWARE_METER_REPORT.md](SECURITY_F1_THREAD_AWARE_METER_REPORT.md).
+
 **Status: IMPLEMENTED and TESTED. VERIFICATION PENDING** (no independent
 review).
 

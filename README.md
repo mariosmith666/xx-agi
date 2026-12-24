@@ -16,7 +16,8 @@ and seccomp**. Read
 | [docs/STAGE_0_4_END_TO_END_WORKFLOWS.md](docs/STAGE_0_4_END_TO_END_WORKFLOWS.md) | Stage 0.4: permissions, messages, workflows 1–7 |
 | [docs/STAGE_0_4_COMPLETION_REPORT.md](docs/STAGE_0_4_COMPLETION_REPORT.md) | Stage 0.4: acceptance gate and results |
 | [docs/STAGE_0_3_2_F5_ASSESSMENT.md](docs/STAGE_0_3_2_F5_ASSESSMENT.md) | F5 residual: measurements and options for the owner's decision |
-| [docs/STAGE_0_3_2_F5_REMEDIATION_REPORT.md](docs/STAGE_0_3_2_F5_REMEDIATION_REPORT.md) | F5 remediation: reproduction, conservative accounting, denied holders, residual limits |
+| [docs/STAGE_0_3_2_F5_REMEDIATION_REPORT.md](docs/STAGE_0_3_2_F5_REMEDIATION_REPORT.md) | F5 remediation: reproduction, conservative accounting, denied holders, residual limits (coverage corrected by F-1) |
+| [docs/SECURITY_F1_THREAD_AWARE_METER_REPORT.md](docs/SECURITY_F1_THREAD_AWARE_METER_REPORT.md) | F-1 remediation: threads that hid held deleted files from the write meter; per-thread accounting, evidence, limits |
 | [docs/MASTER_PROGRAMME_PROGRESS.md](docs/MASTER_PROGRAMME_PROGRESS.md) | Programme progress record and handoff |
 | [docs/STAGE_0_3_2_SECURITY_FINAL_REPORT.md](docs/STAGE_0_3_2_SECURITY_FINAL_REPORT.md) | Stage 0.3.2 closure: five findings of the audit of 85efcf7 (other-process limits and scheduling, unsampled writes after closed pipes, deleted mappings, deep trees); fixes, tests, evidence and what remains open |
 | [docs/STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md](docs/STAGE_0_3_2_SECURITY_REMEDIATION_REPORT.md) | Stage 0.3.2: six self-review findings (listen, signals, namespaces, reply memory, total writes, import-path reads); fixes, tests, results and remaining limits |

@@ -114,6 +114,11 @@ is tested with Landlock reported missing (`FailClosedTest`).
   flight, Landlock domains) and `fallocate` past the file size are denied
   by seccomp. This applies to the runner and plugins alike: both use
   `isolation._WriteMeter` and `sandbox._seccomp_program`.
+- **Threads** (F-1 remediation): every thread's descriptor table and the
+  shared memory map are measured, also after the main thread exits.
+  Before that fix, a thread could hold deleted files out of sight once the
+  main thread had exited. See
+  [SECURITY_F1_THREAD_AWARE_METER_REPORT.md](SECURITY_F1_THREAD_AWARE_METER_REPORT.md).
 - **Conservative cost:** as non-root, code under test that keeps four or
   more deleted files mapped is stopped with `resource_limit`, even when
   they are small.
