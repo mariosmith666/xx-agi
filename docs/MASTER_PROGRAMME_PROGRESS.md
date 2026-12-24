@@ -21,6 +21,15 @@ author (Claude), never independently, unless stated otherwise.
   `stage-0.4-integration`), a separate security task. IMPLEMENTED and
   TESTED, VERIFICATION PENDING. See
   [STAGE_0_3_2_F5_REMEDIATION_REPORT.md](STAGE_0_3_2_F5_REMEDIATION_REPORT.md).
+  A second review found F-1 (threads hide held files), so that change on
+  its own is incomplete.
+- **F-1 remediation:** branch `security-f1-thread-aware-meter` (on
+  `security-f5-remediation`, `d1bf01e`). IMPLEMENTED and TESTED,
+  VERIFICATION PENDING. See
+  [SECURITY_F1_THREAD_AWARE_METER_REPORT.md](SECURITY_F1_THREAD_AWARE_METER_REPORT.md).
+- **Experimental tmpfs containment:** branch
+  `experimental-tmpfs-containment`, not integrated, for separate
+  evaluation.
 - **Exact next action:**
   1. The owner's decisions:
      - F5: an independent review of the remediation, then whether to
