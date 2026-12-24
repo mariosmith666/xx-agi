@@ -76,6 +76,8 @@ WRITE_SAMPLE_INTERVAL = 0.02          # seconds; raised to 2x the walk time
 # largest file already in a writable directory, if bigger), plus room for
 # metadata blocks (extent or indirect blocks, an xattr block).
 UNMEASURED_FILE_MARGIN = 1024 * 1024
+# More threads than this can't be measured within a sample; the run fails.
+MAX_WORKER_THREADS = 256
 # The only modules a worker may be started from: the plugin worker and the
 # test-runner worker (Stage 0.4). The command line is never built from input.
 WORKER_MODULES = {"plugin": "xxagi.worker", "testrun": "xxagi.testrunner.worker"}
@@ -395,8 +397,9 @@ class _WriteMeter:
     read makes the measurement fail, which fails the run.
 
     A deleted file survives only while something references it. The worker
-    can reference one through a descriptor (/proc/<pid>/fd: measured
-    exactly) or a memory mapping (/proc/<pid>/maps). The sandbox denies the
+    can reference one through a descriptor (each thread's
+    /proc/<pid>/task/<tid>/fd: measured exactly) or a memory mapping (the
+    maps of a live thread). The sandbox denies the
     other ways (descriptor passing, Landlock rules; see sandbox.py). A
     mapped deleted file is measured through /proc/<pid>/map_files where
     this process may stat it (root, normally); otherwise, and whenever the
@@ -451,23 +454,72 @@ class _WriteMeter:
         return total, entries
 
     def _nameless(self, pid: int) -> int:
-        fd_dir = f"/proc/{pid}/fd"
+        """Deleted files the worker still holds, across every thread.
+
+        /proc/<pid>/fd and /proc/<pid>/maps describe only the thread-group
+        leader: once the main thread has exited they are empty (or, for a
+        non-root parent, unreadable) while other threads keep running and
+        holding files (review finding F-1). So every task under
+        /proc/<pid>/task is measured: each one's descriptor table (a thread
+        created without CLONE_FILES has its own, visible only there), and
+        the address space, which every thread shares (the sandbox allows
+        only CLONE_THREAD, which implies CLONE_VM), from a thread that
+        still has it.
+
+        A read error is excused only for a task whose own state shows it
+        has finished (zombie or dead) or has released its address space
+        (in do_exit, closing its files); for any other task, and whenever
+        the state can't be determined, the run fails."""
+        task_dir = f"/proc/{pid}/task"
         try:
-            fds = os.listdir(fd_dir)
-        except FileNotFoundError:   # the worker has exited
+            tids = os.listdir(task_dir)
+        except FileNotFoundError:   # the worker has exited and been reaped
             return 0
         except OSError as exc:
-            # Once an exiting process has released its address space, the
-            # kernel makes /proc/<pid>/fd root-owned until it is reaped; its
-            # files are being closed. Any other refusal (for example a
-            # worker that made itself non-dumpable) fails the run.
-            if _WriteMeter._exiting(pid):
-                return 0
-            raise WorkerError("crash", f"write limit: cannot read the worker's open files "
+            raise WorkerError("crash", f"write limit: cannot list the worker's threads "
                               f"({exc.strerror}); worker killed") from None
+        if len(tids) > MAX_WORKER_THREADS:
+            raise WorkerError("crash", f"write limit: the worker runs more than "
+                              f"{MAX_WORKER_THREADS} threads, too many to measure; worker killed")
         total = 0
-        seen = set()
-        for fd in fds:
+        seen: set = set()
+        for tid in tids:
+            if self._task_state(pid, tid) in ("gone", "dead"):
+                continue
+            try:
+                total += self._descriptors(f"{task_dir}/{tid}/fd", seen)
+            except OSError as exc:
+                if self._task_state(pid, tid) in ("gone", "dead", "released"):
+                    continue
+                raise WorkerError("crash", f"write limit: cannot read the worker's open files "
+                                  f"(thread {tid}: {exc.strerror}); worker killed") from None
+        for tid in tids:
+            if self._task_state(pid, tid) in ("gone", "dead", "released"):
+                continue   # "unknown" is read like "live": fail closed
+            try:
+                with open(f"{task_dir}/{tid}/maps", "rb") as fh:
+                    lines = fh.read().splitlines()
+            except OSError as exc:
+                if self._task_state(pid, tid) in ("gone", "dead", "released"):
+                    continue
+                raise WorkerError("crash", f"write limit: cannot read the worker's memory map "
+                                  f"({exc.strerror}); worker killed") from None
+            if not lines:
+                if self._task_state(pid, tid) in ("gone", "dead", "released"):
+                    continue   # its address space went away while it was being read
+                raise WorkerError("crash", "write limit: a running worker thread shows no "
+                                  "memory map; worker killed")
+            return total + self._charge_mappings(lines, tid, seen)
+        # No listed thread still has an address space: the process is exiting
+        # (a new thread could only be created by one that has it).
+        return total
+
+    def _descriptors(self, fd_dir: str, seen: set) -> int:
+        """Allocated size of deleted regular files open in one descriptor
+        table, each file once across all tables. Raises OSError when the
+        table can't be listed."""
+        total = 0
+        for fd in os.listdir(fd_dir):
             try:
                 st = os.stat(f"{fd_dir}/{fd}")
             except FileNotFoundError:   # closed in the meantime
@@ -481,26 +533,44 @@ class _WriteMeter:
                 if key not in seen:
                     seen.add(key)
                     total += st.st_blocks * 512
-        return total + self._deleted_mappings(pid, seen)
+        return total
+
+    @staticmethod
+    def _task_state(pid: int, tid: str) -> str:
+        """"gone" (no such task), "dead" (zombie or dead: holds neither
+        files nor memory), "released" (alive but without an address space:
+        in do_exit), "live", or "unknown" (treated like live by callers)."""
+        try:
+            with open(f"/proc/{pid}/task/{tid}/stat") as fh:
+                fields = fh.read().rsplit(")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            return "gone"
+        except (OSError, IndexError):
+            return "unknown"
+        try:   # fields[0] is the state (field 3), fields[20] the vsize (field 23)
+            if fields[0] in ("Z", "X", "x"):
+                return "dead"
+            return "released" if int(fields[20]) == 0 else "live"
+        except (IndexError, ValueError):
+            return "unknown"
 
     def _deleted_mappings(self, pid: int, seen: set) -> int:
+        """Deleted files mapped by the process (through its leader's
+        /proc/<pid>/maps); see _charge_mappings. Kept for callers that
+        measure a single-threaded process; the worker is measured with
+        _nameless, which reads the maps of a live thread."""
+        with open(f"/proc/{pid}/maps", "rb") as fh:
+            lines = fh.read().splitlines()
+        return self._charge_mappings(lines, pid, seen)
+
+    def _charge_mappings(self, lines: List[bytes], task: Any, seen: set) -> int:
         """Deleted files the worker still maps but no longer holds open,
         shared or private: either kind keeps the file's blocks allocated.
         Counted once per file, as its allocated size where this process can
-        stat /proc/<pid>/map_files (and the entry is the same file),
+        stat /proc/<task>/map_files (and the entry is the same file),
         otherwise as `file_charge`. Lines that can't be parsed are charged
         too. Only anonymous shared memory ("/dev/zero (deleted)", memory
         bounded by RLIMIT_AS, not disk) is left out."""
-        try:
-            with open(f"/proc/{pid}/maps", "rb") as fh:
-                lines = fh.read().splitlines()
-        except FileNotFoundError:
-            return 0
-        except OSError as exc:
-            if _WriteMeter._exiting(pid):
-                return 0
-            raise WorkerError("crash", f"write limit: cannot read the worker's memory map "
-                              f"({exc.strerror}); worker killed") from None
         charges: Dict[Any, int] = {}
         for line in lines:
             if not line.endswith(b" (deleted)"):
@@ -521,26 +591,14 @@ class _WriteMeter:
                 continue
             charges[key] = self.file_charge
             try:
-                st = os.stat(f"/proc/{pid}/map_files/{start:x}-{end:x}")
+                # The tid may be reused by an unrelated process by now; the
+                # inode comparison below rejects any other file.
+                st = os.stat(f"/proc/{task}/map_files/{start:x}-{end:x}")
             except OSError:
                 continue
             if (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) == key:
                 charges[key] = st.st_blocks * 512
         return sum(charges.values())
-
-    @staticmethod
-    def _exiting(pid: int) -> bool:
-        try:
-            with open(f"/proc/{pid}/stat") as fh:
-                fields = fh.read().rsplit(")", 1)[1].split()
-        except FileNotFoundError:
-            return True
-        except (OSError, IndexError):
-            return False
-        try:   # fields[0] is the state (field 3), fields[20] the vsize (field 23)
-            return fields[0] in ("Z", "X", "x") or int(fields[20]) == 0
-        except (IndexError, ValueError):
-            return False
 
     def check(self, pid: Optional[int]) -> None:
         """Raise WorkerError when growth exceeds a limit. `pid` is the
