@@ -180,18 +180,22 @@ class F5AccountingTest(unittest.TestCase):
         real_stat = os.stat
 
         def stat(path, *a, **k):
-            if path.startswith("/proc/1/fd/"):
+            if path.startswith("/proc/1/task/1/fd/"):
                 raise OSError(errno.EACCES, "denied")
             return real_stat(path, *a, **k)
-        with mock.patch.object(isolation.os, "listdir", return_value=["3", "4"]), \
+        listdir = mock.Mock(side_effect=lambda path: ["1"] if path.endswith("/task") else ["3", "4"])
+        with mock.patch.object(isolation.os, "listdir", listdir), \
                 mock.patch.object(isolation.os, "stat", side_effect=stat), \
-                mock.patch.object(self.meter, "_deleted_mappings", return_value=0):
+                mock.patch.object(isolation._WriteMeter, "_task_state", return_value="live"), \
+                mock.patch("builtins.open", mock.mock_open(read_data=b"00400000-00401000 r--p 0 08:01 1 /bin/x\n")):
             self.assertEqual(self.meter._nameless(1), 2 * self.charge)
 
     def test_closed_descriptor_skipped(self):
-        with mock.patch.object(isolation.os, "listdir", return_value=["3"]), \
+        listdir = mock.Mock(side_effect=lambda path: ["1"] if path.endswith("/task") else ["3"])
+        with mock.patch.object(isolation.os, "listdir", listdir), \
                 mock.patch.object(isolation.os, "stat", side_effect=FileNotFoundError()), \
-                mock.patch.object(self.meter, "_deleted_mappings", return_value=0):
+                mock.patch.object(isolation._WriteMeter, "_task_state", return_value="live"), \
+                mock.patch("builtins.open", mock.mock_open(read_data=b"00400000-00401000 r--p 0 08:01 1 /bin/x\n")):
             self.assertEqual(self.meter._nameless(1), 0)
 
     def test_exhaustion(self):
@@ -199,7 +203,11 @@ class F5AccountingTest(unittest.TestCase):
         def run(n):
             lines = [maps_line(0x7f00000 + i * 0x1000, b"08:01", 100 + i, b"/t/f (deleted)", b"r--p")
                      for i in range(n)]
-            with mock.patch.object(isolation.os, "listdir", return_value=[]):
+            # One live thread with an empty descriptor table (the meter reads
+            # every task under /proc/<pid>/task since the F-1 remediation).
+            listdir = mock.Mock(side_effect=lambda path: ["1"] if path.endswith("/task") else [])
+            with mock.patch.object(isolation.os, "listdir", listdir), \
+                    mock.patch.object(isolation._WriteMeter, "_task_state", return_value="live"):
                 with mock.patch("builtins.open", mock.mock_open(read_data=b"\n".join(lines))), \
                         mock.patch.object(isolation.os, "stat",
                                           side_effect=OSError(errno.EACCES, "denied")):
@@ -487,16 +495,20 @@ class F5LiveRunnerTest(unittest.TestCase):
 
     def test_cleanup_failure_after_kill_reported(self):
         import glob
-        before = set(glob.glob(os.path.join(tempfile.gettempdir(), "xxagi-worker-*")))
-        with mock.patch.object(isolation, "_remove_tree", lambda p: False):
-            rep, _ = self.run_mode("private4k")
-        for leftover in set(glob.glob(os.path.join(tempfile.gettempdir(), "xxagi-worker-*"))) - before:
-            _remove_tree(leftover)
-        self.assertEqual(rep.status, "resource_limit")
-        self.assertTrue(rep.cleanup.startswith("left: "), rep.cleanup)
-        left = rep.cleanup[len("left: "):]
-        # The worker is dead, so the deleted files are freed; only names remain.
-        self.assertTrue(_remove_tree(left))
+        pattern = os.path.join(tempfile.gettempdir(), "xxagi-[wt]*-*")   # worker-*, testrun-*
+        before = set(glob.glob(pattern))
+        rep = None
+        try:
+            with mock.patch.object(isolation, "_remove_tree", lambda p: False):
+                rep, _ = self.run_mode("private4k")
+            self.assertEqual(rep.status, "resource_limit")
+            self.assertTrue(rep.cleanup.startswith("left: "), rep.cleanup)
+            left = rep.cleanup[len("left: "):]
+            # The worker is dead, so the deleted files are freed; only names remain.
+            self.assertTrue(_remove_tree(left))
+        finally:   # also when an assertion fails (F-1 branch: test hygiene)
+            for leftover in set(glob.glob(pattern)) - before:
+                _remove_tree(leftover)
 
 
 if __name__ == "__main__":
